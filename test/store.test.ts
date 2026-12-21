@@ -71,6 +71,25 @@ describe("values", () => {
     expect([s.values.name, s.initial.name, s.errors, s.touched.size, s.submitted]).toEqual(["C", "C", {}, 0, false]);
     expect(store.isDirty()).toBe(false);
   });
+
+  test("rebase moves the baseline only: values, errors, touched and row keys stay", () => {
+    const store = createStore(start());
+    store.batch(() => {
+      store.set("name", "B");
+      store.touch("name");
+      store.setErrors({ name: "x" });
+    });
+    const keys = store.rows.keys("items");
+    const saved = store.getState().values;
+    store.set("items.0.qty", 9);
+    store.rebase(saved);
+    const s = store.getState();
+    expect([s.values.name, s.initial.name, s.errors, s.touched.size]).toEqual(["B", "B", { name: "x" }, 1]);
+    expect(store.rows.keys("items")).toEqual(keys);
+    // - changed after the saved state: still dirty there
+    expect(store.isDirty("name")).toBe(false);
+    expect(store.isDirty("items")).toBe(true);
+  });
 });
 
 describe("errors", () => {

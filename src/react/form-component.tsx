@@ -281,7 +281,8 @@ export function createFormComponent<Def extends AnyDefinition>(definition: Def, 
       const current = records ?? record;
       if (!base.inline || !opened.current || loading || Object.is(lastValue.current, current)) return;
       lastValue.current = current;
-      if (!controller.isDirty()) controller.open({ value: record, ...bulk, ctx, props, readOnly });
+      // - after a save the form is not dirty: the refetched record comes in without losing the user's place
+      if (!controller.isDirty()) controller.refresh({ value: record, ...bulk, ctx, props, readOnly });
     });
 
     // - switching between view and edit starts a fresh session
@@ -297,7 +298,8 @@ export function createFormComponent<Def extends AnyDefinition>(definition: Def, 
     }, [controller, ctx, props, loading]);
 
     // ── browser duties ─────────────────────────────────────────────────────
-    // - leaving the page with unsaved changes asks first (autosave forms flush instead)
+    // - leaving the page with unsaved changes asks first (autosave forms flush instead);
+    //   a successful save makes the saved values the baseline, so it no longer asks after it
     useEffect(() => {
       if (!open || readOnly || autosave || !controller.behavior.confirmDiscard) return;
       const onBeforeUnload = (event: BeforeUnloadEvent) => {

@@ -154,11 +154,11 @@ export interface FormApi {
   /** A user change at `path`. */
   readonly set: (path: string, value: unknown) => void;
   readonly submit: () => Promise<unknown>;
-  /** The user changed something (bulk: set any field). */
+  /** The user changed something since the form opened or was last saved (bulk: set any field). */
   readonly isDirty: () => boolean;
-  /** Back to the values the form opened with. */
+  /** Back to the last saved values, else to those the form opened with. */
   readonly reset: () => void;
-  /** Back to the opened value at `path` only (bulk: the field is no longer set). */
+  /** Back to the last saved (else opened) value at `path` only (bulk: the field is no longer set). */
   readonly resetField: (path: string) => void;
   /** Block submit (and hold autosave) while `work` runs: `await api.busy(upload(file))`. */
   readonly busy: <T>(work: Promise<T>) => Promise<T>;

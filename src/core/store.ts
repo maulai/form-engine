@@ -5,7 +5,7 @@ import type { FieldErrors } from "./schema";
 /** Snapshot of a store; a new object on every change (safe for `useSyncExternalStore`). */
 export interface StoreState<T> {
   readonly values: T;
-  /** Values the form opened with; `dirty` compares against them. */
+  /** Values the form opened with, or last saved; `dirty` compares against them. */
   readonly initial: T;
   /** Errors currently shown, by dot path. */
   readonly errors: FieldErrors;
@@ -26,6 +26,11 @@ export interface FormStore<T> {
   reset(values: T): void;
   /** Take the current values at `paths` as initial ones (defaults that arrive later): not dirty there. */
   adopt(paths: readonly string[]): void;
+  /**
+   * New initial values (the state just saved); `dirty` compares against them from now on.
+   * - Values, errors, touched paths and row keys stay: what changed since then is still dirty.
+   */
+  rebase(initial: T): void;
   touch(path: string): void;
   /**
    * Replace errors.
@@ -215,6 +220,9 @@ export function createStore<T>(initialValues: T): FormStore<T> {
       let initial = state.initial;
       for (const path of paths) initial = setPath(initial, path, getPath(state.values, path));
       if (initial !== state.initial) update({ initial });
+    },
+    rebase(initial) {
+      if (!Object.is(initial, state.initial)) update({ initial });
     },
     touch(path) {
       if (state.touched.has(path)) return;

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1
+
+- After a successful save the saved values are the new baseline. An inline form that navigates in
+  `onSuccess` no longer triggers the leave-page prompt, and a dialog with `afterSubmit: "keep"` closes
+  without asking to discard. What was typed while saving stays a change. In bulk editing the sent
+  fields count as shared by all records afterwards.
+- `api.reset()` goes back to the last saved values, not to the record the form opened with.
+- Inline forms take over a refetched record after a save: equal values change nothing, others reload
+  on the same panel. New: `controller.refresh(input)`, `store.rebase(initial)`.
+
 ## 0.1.0
 
 First release: declarative, headless forms for React.

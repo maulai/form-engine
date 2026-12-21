@@ -4,6 +4,7 @@ import { defaultErrorAdapter, routeErrors, type ConfirmRequest, type ErrorAdapte
 import type { FormDefinition } from "./form";
 import type { Kinds } from "./kind";
 import { resolve } from "./args";
+import { equal } from "./equal";
 import { getPath } from "./path";
 import { bulkUnits, inUnits, mergeRecords, patched, unitsAt, type BulkState, type BulkValue } from "./bulk";
 import { validate, type FieldErrors } from "./schema";
@@ -81,6 +82,13 @@ export interface Controller<R = unknown> {
   subscribe(listener: () => void): () => void;
   /** Start a session: initial values, fresh history, no errors. Call before anything else. */
   open(input?: OpenInput): void;
+  /**
+   * A newer version of the open record (a refetch): take it over without losing the user's place.
+   * - Values it opens with equal the shown ones: nothing to reload (only `value`, `ctx`, `props` change).
+   * - Else it starts over like `open`, keeping the active panel and the revealed fields.
+   * - Call it only while not dirty: it replaces the values.
+   */
+  refresh(input?: OpenInput): void;
   /** New context or props (e.g. from hooks on every render); re-evaluates when they changed. */
   setContext(input: { readonly ctx?: unknown; readonly props?: unknown }): void;
   /** A user edit: runs effects, validation timing and autosave. Code that sets values uses `store.set`. */
@@ -107,11 +115,14 @@ export interface Controller<R = unknown> {
   /** Show a `.revealable()` field that is still collapsed, and focus it. */
   reveal(path: string): void;
   /**
-   * Back to the values the session opened with (same record, context and props).
+   * Back to the last saved values, else to those the session opened with (same record, context and props).
    * - With `path`: only there (errors there go too); in bulk the unit is no longer set.
    */
   reset(path?: string): void;
-  /** The user changed something (in bulk: set any unit). */
+  /**
+   * The user changed something since the form opened or was last saved (in bulk: set any unit).
+   * - A successful save makes the saved values the baseline: changes made while saving stay dirty.
+   */
   isDirty(): boolean;
   /**
    * Mark work in flight (an upload, a lookup): submit is blocked and autosave waits until it settles.
@@ -124,6 +135,9 @@ export interface Controller<R = unknown> {
 }
 
 type Args = { values: unknown; ctx: unknown; props: unknown; edit: boolean; value: unknown; bulk?: readonly unknown[]; row?: unknown; index?: number };
+
+/** What a submit sent: the form's values then, and in bulk the set units. */
+type Sent = { readonly values: unknown; readonly paths?: readonly string[] };
 
 const inScope = (path: string, scope: string) => path === scope || path.startsWith(`${scope}.`);
 const pick = (errors: FieldErrors, scope: string) => Object.fromEntries(Object.entries(errors).filter(([p]) => inScope(p, scope)));
@@ -166,6 +180,10 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
   let units: readonly string[] = [];
   let mixed: ReadonlyMap<string, readonly BulkValue[]> = new Map();
   let bulkSet = new Set<string>();
+  // - what the last submit sent (form values, and in bulk the set units); a confirmed retry sends it again
+  let sent: Sent = { values: undefined };
+  // - a save succeeded this session: the store's initial values are the saved ones
+  let savedBaseline = false;
 
   /** Server request + the form's own wording (`confirm.title` / `confirm.action` in the spec). */
   const confirmOf = (request: ConfirmRequest): ConfirmRequest => {
@@ -325,8 +343,27 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
     store.setErrors({ ...store.getState().errors, ...error.fields });
   };
 
+  /**
+   * After a successful save the saved values are the baseline: not dirty, no "discard?", no leave-page prompt.
+   * - Only what was sent: values changed while saving stay dirty.
+   * - Bulk: the records now hold the sent units; those agree across them and are no longer set
+   *   (unless the user changed them again meanwhile).
+   */
+  const rebase = ({ values, paths }: Sent) => {
+    savedBaseline = true;
+    if (!perRecord || !paths) {
+      store.rebase(values);
+      return;
+    }
+    const current = store.getState().values;
+    perRecord = perRecord.map((record) => patched(record, values, paths));
+    mixed = new Map([...mixed].filter(([unit]) => !paths.includes(unit)));
+    bulkSet = new Set([...bulkSet].filter((unit) => !paths.includes(unit) || !equal(getPath(current, unit), getPath(values, unit))));
+    store.rebase(patched(store.getState().initial, values, paths));
+  };
+
   /** Handle an outcome; `interactive` = a submit by the user (focus, panel switch). */
-  const settleOutcome = (outcome: SubmitOutcome<R>, values: unknown, interactive: boolean): SubmitOutcome<R> => {
+  const settleOutcome = (outcome: SubmitOutcome<R>, { values, ...rest }: Sent, interactive: boolean): SubmitOutcome<R> => {
     switch (outcome.status) {
       case "invalid": {
         store.setErrors(outcome.errors);
@@ -349,8 +386,12 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
         serverMessage = undefined;
         autosave?.saved(values);
         if (spec.afterSubmit === "reset") reopen();
-        else if (interactive) store.setErrors({});
-        publish({ saves: state.saves + 1 });
+        else {
+          // - before `onSuccess`: it may leave the page, the leave-page prompt must see a clean form
+          rebase({ values, ...rest });
+          if (interactive) store.setErrors({});
+        }
+        publish({ saves: state.saves + 1, ...(perRecord && { bulk: bulkState()! }) });
         options.onSuccess?.(outcome.result);
         break;
       }
@@ -375,7 +416,10 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
     const { confirm: _dropped, ...rest } = state;
     state = rest;
     if (perRecord) return saveBulk(values, interactive);
-    return settleOutcome(await submitter.submit(prepared()), values, interactive);
+    // - this submit's own record: a later submit (autosave) may replace `sent` before this one settles
+    const own: Sent = { values };
+    sent = own;
+    return settleOutcome(await submitter.submit(prepared()), own, interactive);
   };
 
   /**
@@ -391,10 +435,12 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
     const checks = await Promise.all(records.map((own) => validate(options.definition.schema, session.prepare(state.view, patched(own, values, paths)))));
     const errors: FieldErrors = {};
     for (const check of checks) for (const [p, m] of Object.entries(check.errors ?? {})) if (inUnits(paths, p)) errors[p] ??= m;
-    if (Object.keys(errors).length > 0) return settleOutcome({ status: "invalid", errors }, values, interactive);
+    if (Object.keys(errors).length > 0) return settleOutcome({ status: "invalid", errors }, { values }, interactive);
     const output = checks.find((c) => !c.errors)?.value ?? values;
     const input = { records: lastOpen.records!, changes: patched({}, output, paths), paths };
-    return settleOutcome(await bulkSubmitter.submit(input), values, interactive);
+    const own: Sent = { values, paths };
+    sent = own;
+    return settleOutcome(await bulkSubmitter.submit(input), own, interactive);
   };
 
   /** Bulk: units touched by a user action become set. */
@@ -526,7 +572,15 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
       publish({ revealed: new Set([...state.revealed, path]), focus: { path, seq: ++focusSeq } }, state.view);
     },
     reset(path) {
-      if (path === undefined) return controller.open(lastOpen);
+      if (path === undefined) {
+        if (!savedBaseline) return controller.open(lastOpen);
+        // - after a save: back to what was saved, not to the record the session opened with
+        bulkSet = new Set();
+        serverMessage = undefined;
+        store.reset(store.getState().initial);
+        if (perRecord) publish({ bulk: bulkState()! });
+        return;
+      }
       store.batch(() => {
         store.set(path, getPath(store.getState().initial, path));
         store.setErrors({}, path);
@@ -564,6 +618,8 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
       lastOpen = input;
       activePanel = 0;
       serverMessage = undefined;
+      savedBaseline = false;
+      sent = { values: undefined };
       reopen = () => {
         session.reset();
         memo = new Map();
@@ -597,6 +653,27 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
       // - fixed values are applied by the store subscription; the settled state is the baseline
       autosave?.saved(store.getState().values);
       if (store.isDirty()) store.reset(store.getState().values);
+    },
+    refresh(input = {}) {
+      // - the usual case after a save: the refetched record is what the form shows; reopening would
+      //   only reset the panel, new row keys would remount rows (and drop the focus in them)
+      if (!input.records && !perRecord && (input.readOnly === true) === readOnly) {
+        const next = initialValues(spec, { value: input.value, ctx: input.ctx, props: input.props ?? {} });
+        if (equal(next, store.getState().values)) {
+          ctx = input.ctx;
+          props = input.props ?? {};
+          edit = input.value !== undefined;
+          lastOpen = input;
+          savedBaseline = false;
+          publish();
+          return;
+        }
+      }
+      const { revealed, saves } = state;
+      const panel = activePanel;
+      controller.open(input);
+      activePanel = panel;
+      publish({ revealed, saves });
     },
     setContext(input) {
       if (Object.is(input.ctx, ctx) && Object.is(input.props, props)) return;
@@ -636,11 +713,12 @@ export function createController<D extends AnyDefinition, R = unknown>(options: 
       return save(true);
     },
     async confirm() {
-      const values = store.getState().values;
+      // - the retry sends what the submit sent: that is the baseline after success
+      const retried = sent;
       const { confirm: _dropped, ...rest } = state;
       state = rest;
       publish();
-      return settleOutcome(await (perRecord ? bulkSubmitter : submitter).confirm(), values, true);
+      return settleOutcome(await (perRecord ? bulkSubmitter : submitter).confirm(), retried, true);
     },
     dismiss() {
       submitter.dismiss();

@@ -226,7 +226,7 @@ items: f.rows((r) => ({ ...parts(r), note: r.text("Note") }))     // or f.rows(p
 | Prop | |
 |---|---|
 | `action(input)` | save; throw to reject |
-| `value` | record to edit (sets `edit`); without it the form creates |
+| `value` | record to edit (sets `edit`); without it the form creates. Inline, a new `value` (a refetch) is taken over unless the user is editing; equal values change nothing, others reload on the same panel |
 | `onSuccess(result)` | gets the action's result (navigate, show a secret) |
 | `trigger` / `open` + `onOpenChange` / `inline` | presentation: chosen here, not in the spec |
 | `pending` | data still loading: placeholders, no submit |
@@ -287,7 +287,7 @@ const product = useArgs(({ row, parent, ctx, props }) => …);   // arguments of
 const total = useValues((v) => sum(v.items));
 const rows = useRows<Line>("items"); // { keys, rows, append, insert, remove, move }
 const api = useFormApi();            // { get, set, submit, isDirty, reset, resetField, busy }
-// api.reset(): back to the opened values · api.resetField("note"): only there · await api.busy(upload(file)): submit waits for it
+// api.reset(): back to the last saved values, else the opened ones · api.resetField("note"): only there · await api.busy(upload(file)): submit waits for it
 ```
 
 `set` counts as a user change: effects, validation timing and autosave apply.
@@ -357,7 +357,7 @@ These hold for every form; the kit may change them once via `behavior`:
 | `validation` | `"submit-then-blur"`: nothing before the first submit, then on blur; while typing errors only disappear. Autosave forms validate on change |
 | `collapseSingleOption` | a choice with exactly one option is selected and shown read-only. The choice is a default, not an edit: its `onChange` and `effects` run (what follows is filled in), but neither makes the form dirty (no autosave, no "discard?") |
 | `focusFirstError` | after a failed submit: focus, scroll, switch panel |
-| `confirmDiscard` | closing a dirty dialog asks first; leaving the page with unsaved changes asks too (`beforeunload`) |
+| `confirmDiscard` | closing a dirty dialog asks first; leaving the page with unsaved changes asks too (`beforeunload`). A successful save makes the saved values the baseline (before `onSuccess`, which may navigate): only what changed while saving still counts |
 | `autosaveDelay` | 800 ms; saves are latest-wins, flushed on page hide and unmount |
 
 Also built in: Ctrl/Cmd+Enter submits, a fresh session on every open, and rows with stable keys (errors move with their row).
