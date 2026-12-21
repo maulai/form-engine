@@ -86,12 +86,23 @@ export const layout: Layout = {
     </fieldset>
   ),
   // - a table cell shows no label (the header names the column); `place`/`as` say where the frame sits
-  FieldFrame: ({ id, label, hint, error, place, as, children }) => (
+  FieldFrame: ({ id, label, hint, error, place, as, bulk, children }) => (
     <div data-place={place}>
       {label && !(place === "row" && as === "table") && <label htmlFor={id}>{label}</label>}
       {children}
       {hint && <small data-tone={hint.tone}>{hint.text}</small>}
       {error && <p role="alert">{error}</p>}
+      {/* - bulk editing: the state, the differing values ("2 values") and the ways back */}
+      {bulk && (
+        <output data-bulk={id} data-state={bulk.state}>
+          {bulk.values && `${bulk.values.length} values`}
+          {bulk.onReset && (
+            <button type="button" onClick={bulk.onReset}>
+              Reset {label}
+            </button>
+          )}
+        </output>
+      )}
     </div>
   ),
   Rows: ({ label, rows, onAdd, addLabel, error, picker, summary }) => (
@@ -145,6 +156,27 @@ export const layout: Layout = {
     ) : null,
   AutosaveStatus: ({ pending, saved }) => <output>{pending ? "Saving" : saved ? "Saved" : ""}</output>,
   Loading: () => <p role="status">Loading</p>,
+  Inherited: ({ id, mode, inherited, readOnly, onOverride, onReset, overrideLabel, resetLabel, children }) =>
+    mode === "inherited" ? (
+      <div data-inherited={id}>
+        <span>{inherited}</span>
+        {/* - the override control carries the field's id: the label points at it */}
+        {!readOnly && (
+          <button id={id} type="button" aria-label={overrideLabel} onClick={onOverride}>
+            {overrideLabel}
+          </button>
+        )}
+      </div>
+    ) : (
+      <div data-overridden={id}>
+        {children}
+        {!readOnly && (
+          <button type="button" onClick={onReset}>
+            {resetLabel}
+          </button>
+        )}
+      </div>
+    ),
   Picker: ({ items, onPick, placement, custom, disabled }) => (
     <div role="listbox" aria-label={`picker ${placement}`} aria-disabled={disabled || undefined}>
       {items.map((item) => (

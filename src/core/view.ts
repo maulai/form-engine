@@ -10,7 +10,7 @@ import type { Condition, FieldDef } from "./field";
 import { CONTENT_KINDS, type Kinds } from "./kind";
 import { configFor, narrowUnique } from "./unique";
 import { getPath, isPresent } from "./path";
-import type { PanelData, PanelStatus, SectionData, SpecData } from "./spec";
+import type { PanelData, PanelStatus, SectionData, SpecData, SubmitSpec } from "./spec";
 
 /** Input of one evaluation. */
 export interface EvaluateInput {
@@ -19,6 +19,10 @@ export interface EvaluateInput {
   readonly ctx?: unknown;
   readonly props?: unknown;
   readonly edit?: boolean;
+  /** The record the form was opened with (`args.value`). */
+  readonly value?: unknown;
+  /** The records of a bulk session (`args.bulk`). */
+  readonly bulk?: readonly unknown[];
   /** Read-only view: every field (and list) is read-only. */
   readonly readOnly?: boolean;
   /** Authored index of the panel the user looks at; falls back to the first visible one. */
@@ -56,6 +60,10 @@ export interface FieldView extends FieldScope {
   readonly placeholder?: string;
   readonly wide: boolean;
   readonly readOnly: boolean;
+  /** `.revealable(label, { at })` fields whose button sits at this field. */
+  readonly reveals?: readonly { readonly path: string; readonly label: string; readonly def: FieldDef }[];
+  /** What an empty value inherits (`.inherits(fn)`), when there is something. */
+  readonly inherited?: Content;
   /** Content of `display` / `note`. */
   readonly content?: Content;
   /** Rows of a `rows` field. */
@@ -90,6 +98,29 @@ export interface PanelView {
   readonly active: boolean;
   /** Sections; empty for panels that are not active (they are not rendered). */
   readonly sections: readonly SectionView[];
+  /** The row this panel shows (a `ListPanel`). */
+  readonly list?: { readonly path: string; readonly index: number };
+}
+
+/**
+ * A `ListPanel` in the navigation: its rows are panels, `base + index` their index.
+ * - `options`: the list's `add`, `sortable`, `removable`, `min`, `max`
+ */
+export interface ListView {
+  readonly path: string;
+  /** The list's `.label()`. */
+  readonly label?: string;
+  readonly base: number;
+  readonly count: number;
+  /** The columns: the fields of a row's panel (for the empty values of a new row). */
+  readonly columns: readonly Entry[];
+  readonly options: ResolvedRowsOptions;
+  readonly readOnly: boolean;
+}
+
+/** Index of the panel of row `row` of the `ListPanel` at authored position `panel`. */
+export function listPanelIndex(panel: number, row: number): number {
+  return 100_000 + panel * 10_000 + row;
 }
 
 /**
@@ -110,20 +141,42 @@ export interface Slot extends FieldScope {
   readonly fixed?: { readonly value: unknown };
 }
 
+/** The submit button, resolved for the current values. */
+export interface SubmitView {
+  readonly label?: string;
+  readonly pending?: string;
+  readonly done?: string;
+  /** `submit.disabled`: blocked, a string says why. */
+  readonly disabled?: true | string;
+}
+
+/**
+ * The list whose picker sits in the dialog's left column (forms without panels).
+ * - `hidden`: the list is hidden right now; the picker stays (disabled), so the dialog keeps its size.
+ */
+export interface SidebarView {
+  readonly field: FieldView;
+  readonly hidden: boolean;
+}
+
 export interface View {
   readonly title?: string;
   readonly description?: string;
+  readonly submit?: SubmitView;
+  readonly sidebar?: SidebarView;
   readonly navigation: boolean;
   /** Visible panels only. */
   readonly panels: readonly PanelView[];
   /** Authored index of the active panel, `-1` when no panel is visible. */
   readonly activePanel: number;
   readonly slots: readonly Slot[];
+  /** Visible `ListPanel`s, also without rows (their add entry). */
+  readonly lists?: readonly ListView[];
 }
 
 // ── evaluation ─────────────────────────────────────────────────────────────
 
-type AnyArgs = { values: unknown; ctx: unknown; props: unknown; edit: boolean; row?: unknown; index?: number; parent?: unknown };
+type AnyArgs = { values: unknown; ctx: unknown; props: unknown; edit: boolean; value?: unknown; bulk?: readonly unknown[]; row?: unknown; index?: number; parent?: unknown };
 
 /**
  * Equality for derived configs and options.
@@ -186,9 +239,11 @@ function holds(condition: string | ((args: never) => boolean) | undefined, args:
  * - Modifiers of the `when` itself (`.if`, `.wide`, …) apply to every case.
  * - The case wins for everything it sets; conditions add up.
  */
-function pickCase(def: FieldDef, scope: unknown): FieldDef | undefined {
+function pickCase(def: FieldDef, scope: unknown, args: AnyArgs): FieldDef | undefined {
   if (def.kind !== "when" || !def.cases) return def;
-  const selected = def.cases.fields[String(getPath(scope, def.cases.path))];
+  const { select, path } = def.cases;
+  const key = select ? (select as (a: AnyArgs) => unknown)(args) : getPath(scope, path!);
+  const selected = def.cases.fields[String(key)];
   if (!selected) return undefined;
   const { cases: _cases, kind: _kind, ...outer } = def;
   return { ...outer, ...selected, conditions: [...(def.conditions ?? []), ...(selected.conditions ?? [])] };
@@ -233,7 +288,7 @@ function rowsOptionsOf(options: Record<string, unknown>, path: string, w: Walk):
 
 function walkField(entry: Entry, base: string, scope: unknown, parentVisible: boolean, w: Walk): FieldView | undefined {
   const path = base ? `${base}.${entry.key}` : entry.key;
-  const picked = pickCase(entry.def, scope);
+  const picked = pickCase(entry.def, scope, w.args);
   const def = picked ?? entry.def;
   const visible = parentVisible && picked !== undefined && passes(def.conditions, scope, w.args);
   const where: FieldScope = {
@@ -261,7 +316,7 @@ function walkField(entry: Entry, base: string, scope: unknown, parentVisible: bo
       const rowPath = `${path}.${index}`;
       // - a list inside a row: that row becomes `parent` of the inner rows
       const rowWalk: Walk = { ...w, args: { ...w.args, row, index, parent: w.args.row }, parentScope: base || undefined, list: list as unknown[] };
-      const fields = columns.flatMap((c) => walkField(c, rowPath, row, true, rowWalk) ?? []);
+      const fields = linkReveals(columns.flatMap((c) => walkField(c, rowPath, row, true, rowWalk) ?? []));
       return { index, path: rowPath, fields };
     });
     rowsOptions = rowsOptionsOf((staticConfig?.options ?? {}) as Record<string, unknown>, path, w);
@@ -277,6 +332,7 @@ function walkField(entry: Entry, base: string, scope: unknown, parentVisible: bo
   const label = call<string>(def.label, w.args);
   const hint = call<Hint | undefined>(def.hint, w.args);
   const placeholder = call<string>(def.placeholder, w.args);
+  const inherited = def.inherited ? (def.inherited as (a: AnyArgs) => Content | undefined)(w.args) : undefined;
   return {
     key: entry.key,
     path,
@@ -290,13 +346,14 @@ function walkField(entry: Entry, base: string, scope: unknown, parentVisible: bo
     ...(hint !== undefined && { hint }),
     ...(placeholder !== undefined && { placeholder }),
     ...(content !== undefined && { content }),
+    ...(inherited !== undefined && { inherited }),
     ...(rows && { rows, ...(rowsOptions && { rowsOptions }) }),
   };
 }
 
 function walkSection(section: SectionData, index: number, visible: boolean, w: Walk): SectionView | undefined {
   const shown = visible && holds(section.if, w.args);
-  const fields = section.fields.flatMap((e) => walkField(e, "", w.args.values, shown, w) ?? []);
+  const fields = linkReveals(section.fields.flatMap((e) => walkField(e, "", w.args.values, shown, w) ?? []));
   if (!shown) return undefined;
   const name = call<string>(section.name, w.args);
   const description = call<string>(section.description, w.args);
@@ -319,13 +376,60 @@ function walkSection(section: SectionData, index: number, visible: boolean, w: W
  */
 export function evaluate(input: EvaluateInput): View {
   const { spec } = input;
-  const args: AnyArgs = { values: input.values, ctx: input.ctx, props: input.props, edit: input.edit ?? false };
-  const visibleIndexes = spec.panels.flatMap((p, i) => (holds(p.if, args) ? [i] : []));
+  const args: AnyArgs = {
+    values: input.values,
+    ctx: input.ctx,
+    props: input.props,
+    edit: input.edit ?? false,
+    value: input.value,
+    ...(input.bulk && { bulk: input.bulk }),
+  };
+  const rowsOf = (panel: PanelData): readonly unknown[] => {
+    const list = panel.list ? getPath(args.values, panel.list.path) : undefined;
+    return Array.isArray(list) ? list : [];
+  };
+  const visibleIndexes = spec.panels.flatMap((p, i) => {
+    if (!holds(p.if, args)) return [];
+    return p.list ? rowsOf(p).map((_, r) => listPanelIndex(i, r)) : [i];
+  });
   const activePanel = visibleIndexes.includes(input.activePanel ?? -1) ? input.activePanel! : (visibleIndexes[0] ?? -1);
 
   const slots: Slot[] = [];
   const panels: PanelView[] = [];
+  const lists: ListView[] = [];
   spec.panels.forEach((panel: PanelData, index) => {
+    if (panel.list) {
+      const { path, label, columns, name, options } = panel.list;
+      const shown = holds(panel.if, args);
+      const rows = rowsOf(panel);
+      rows.forEach((row, r) => {
+        const at = listPanelIndex(index, r);
+        const rowArgs: AnyArgs = { ...args, row, index: r };
+        const w: Walk = { args: rowArgs, slots, panel: at, active: at === activePanel, memo: input.memo, parentScope: undefined, kinds: input.kinds, list: rows, readOnly: input.readOnly === true };
+        const fields = linkReveals(columns.flatMap((c) => walkField(c, `${path}.${r}`, row, shown, w) ?? []));
+        if (!shown) return;
+        panels.push({
+          index: at,
+          name: (name as (a: AnyArgs) => string)(rowArgs),
+          active: at === activePanel,
+          sections: at === activePanel ? [{ index: 0, fields }] : [],
+          list: { path, index: r },
+        });
+      });
+      if (shown) {
+        const w: Walk = { args, slots, panel: index, active: false, memo: input.memo, parentScope: undefined, kinds: input.kinds, list: undefined, readOnly: input.readOnly === true };
+        lists.push({
+          path,
+          ...(label !== undefined && { label }),
+          base: listPanelIndex(index, 0),
+          count: rows.length,
+          columns,
+          options: rowsOptionsOf(options, path, w),
+          readOnly: input.readOnly === true,
+        });
+      }
+      return;
+    }
     const visible = visibleIndexes.includes(index);
     const w: Walk = { args, slots, panel: index, active: index === activePanel, memo: input.memo, parentScope: undefined, kinds: input.kinds, list: undefined, readOnly: input.readOnly === true };
     const sections = panel.sections.flatMap((s, si) => walkSection(s, si, visible, w) ?? []);
@@ -342,12 +446,80 @@ export function evaluate(input: EvaluateInput): View {
 
   const title = call<string | undefined>(spec.title, args);
   const description = call<string | undefined>(spec.description, args);
+  const submit = spec.submit ? submitOf(spec.submit as SubmitSpec<never>, args, input.memo) : undefined;
+  const sidebar = spec.navigation ? undefined : sidebarOf(spec, panels, args, input.memo);
   return {
     navigation: spec.navigation,
     panels,
     activePanel,
     slots,
+    ...(lists.length > 0 && { lists }),
     ...(title !== undefined && { title }),
     ...(description !== undefined && { description }),
+    ...(submit && { submit }),
+    ...(sidebar && { sidebar }),
   };
+}
+
+function submitOf(submit: SubmitSpec<never>, args: AnyArgs, memo: Map<string, unknown> | undefined): SubmitView {
+  const label = call<string | undefined>(submit.label, args);
+  const pending = call<string | undefined>(submit.pending, args);
+  const done = call<string | undefined>(submit.done, args);
+  const blocked = submit.disabled ? (submit.disabled as (a: AnyArgs) => boolean | string | undefined)(args) : undefined;
+  const disabled = typeof blocked === "string" ? blocked : blocked ? true : undefined;
+  return stable(memo, "#submit", {
+    ...(label !== undefined && { label }),
+    ...(pending !== undefined && { pending }),
+    ...(done !== undefined && { done }),
+    ...(disabled !== undefined && { disabled }),
+  });
+}
+
+/**
+ * The list with a sidebar picker: the visible one, else a hidden one from the spec.
+ * - A hidden list gets a minimal read-only view: enough for the picker, which shows disabled.
+ */
+function sidebarOf(spec: SpecData, panels: readonly PanelView[], args: AnyArgs, memo: Map<string, unknown> | undefined): SidebarView | undefined {
+  const isSidebar = (picker: Picker<unknown> | undefined) => picker?.options.placement === "sidebar";
+  for (const section of panels.find((p) => p.active)?.sections ?? []) {
+    const field = section.fields.find((f) => f.kind === "rows" && isSidebar(f.rowsOptions?.picker));
+    if (field) return { field, hidden: false };
+  }
+  for (const section of spec.panels[0]?.sections ?? []) {
+    for (const entry of section.fields) {
+      if (entry.def.kind !== "rows") continue;
+      const options = ((entry.def.config as { options?: Record<string, unknown> } | undefined)?.options ?? {}) as Record<string, unknown>;
+      const picker = (typeof options.picker === "function" ? (options.picker as (a: AnyArgs) => unknown)(listArgs(args)) : options.picker) as Picker<unknown> | undefined;
+      if (!isSidebar(picker)) continue;
+      const field: FieldView = {
+        key: entry.key,
+        path: entry.key,
+        kind: "rows",
+        config: entry.def.config,
+        wide: false,
+        readOnly: true,
+        def: entry.def,
+        scope: "",
+        rows: [],
+        rowsOptions: { ...options, picker } as ResolvedRowsOptions,
+      };
+      return stable(memo, `${entry.key}#sidebar`, { field, hidden: true });
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Attach `.revealable(label, { at })` fields to the field named by `at` (same section or row).
+ * - The target lists them; the binding shows a button per collapsed one next to its label.
+ */
+function linkReveals(fields: FieldView[]): FieldView[] {
+  const sources = fields.filter((f) => f.def.reveal?.at !== undefined);
+  if (sources.length === 0) return fields;
+  return fields.map((target) => {
+    const reveals = sources
+      .filter((s) => s.def.reveal!.at === target.key)
+      .map((s) => ({ path: s.path, label: s.def.reveal!.label, def: s.def }));
+    return reveals.length === 0 ? target : { ...target, reveals };
+  });
 }

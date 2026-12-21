@@ -78,6 +78,8 @@ export interface FieldArgs {
   readonly ctx: unknown;
   readonly props: unknown;
   readonly edit: boolean;
+  /** The record the form was opened with (`undefined` when creating). */
+  readonly value?: unknown;
   readonly row?: unknown;
   readonly index?: number;
   readonly parent?: unknown;
@@ -152,9 +154,12 @@ export interface FormApi {
   /** A user change at `path`. */
   readonly set: (path: string, value: unknown) => void;
   readonly submit: () => Promise<unknown>;
+  /** The user changed something (bulk: set any field). */
   readonly isDirty: () => boolean;
   /** Back to the values the form opened with. */
   readonly reset: () => void;
+  /** Back to the opened value at `path` only (bulk: the field is no longer set). */
+  readonly resetField: (path: string) => void;
   /** Block submit (and hold autosave) while `work` runs: `await api.busy(upload(file))`. */
   readonly busy: <T>(work: Promise<T>) => Promise<T>;
 }
@@ -165,8 +170,9 @@ export function useFormApi(): FormApi {
     get: controller.store.get,
     set: controller.change,
     submit: controller.submit,
-    isDirty: () => controller.store.isDirty(),
-    reset: controller.reset,
+    isDirty: controller.isDirty,
+    reset: () => controller.reset(),
+    resetField: (path) => controller.reset(path),
     busy: controller.busy,
   };
 }

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
@@ -160,6 +160,26 @@ describe("loading", () => {
   });
 
   test("a context hook returning undefined loads first", () => {
+    // - like a query hook: its own state changes when the data arrives
+    let arrive: (data: { owner: string }) => void = () => {};
+    const Loaded = form(s)
+      .context(() => {
+        const [data, setData] = useState<{ owner: string }>();
+        arrive = setData;
+        return data;
+      })
+      .define((f) => ({
+        defaults: (_v, { ctx }) => ({ owner: ctx.owner }),
+        sections: [{ fields: { owner: f.text("Owner") } }],
+      }));
+    render(<Loaded inline action={vi.fn()} />);
+    expect(screen.getByRole("status")).toBeTruthy();
+    act(() => arrive({ owner: "Grace" }));
+    expect((screen.getByLabelText("Owner") as HTMLInputElement).value).toBe("Grace");
+  });
+
+  test("the context hook does not re-run on a parent render alone", () => {
+    // - the data host is memoized: a plain variable read by the hook is not watched
     let data: { owner: string } | undefined;
     const Loaded = form(s)
       .context(() => data)
@@ -168,10 +188,9 @@ describe("loading", () => {
         sections: [{ fields: { owner: f.text("Owner") } }],
       }));
     const { rerender } = render(<Loaded inline action={vi.fn()} />);
-    expect(screen.getByRole("status")).toBeTruthy();
     data = { owner: "Grace" };
     rerender(<Loaded inline action={vi.fn()} />);
-    expect((screen.getByLabelText("Owner") as HTMLInputElement).value).toBe("Grace");
+    expect(screen.getByRole("status")).toBeTruthy();
   });
 });
 

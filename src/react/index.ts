@@ -4,7 +4,7 @@ export { controlProps } from "./control";
 export type { ControlProps } from "./control";
 export { kind } from "./kind";
 export type { ReactKindOptions } from "./kind";
-export type { BaseFormProps, FormComponent, FormProps } from "./form-component";
+export type { BaseFormProps, BulkFormProps, FormComponent, FormProps, GivenOf } from "./form-component";
 export { useArgs, useField, useFormApi, useRows, useSelector, useValues } from "./hooks";
 export { useFormDialog } from "./use-form-dialog";
 export type { DialogFormProps, FormDialog } from "./use-form-dialog";
@@ -12,6 +12,7 @@ export type { FieldApi, FieldArgs, FormApi, RowsApi } from "./hooks";
 export { defaultMessages } from "./types";
 export type {
   AutosaveStatusProps,
+  BulkFieldView,
   ConfirmDialogProps,
   DialogProps,
   FieldFrameProps,
@@ -20,8 +21,10 @@ export type {
   Kit,
   KitOptions,
   Layout,
+  LoadErrorProps,
   Messages,
   HintView,
+  InheritedProps,
   PanelNavProps,
   PanelStatusView,
   PickerProps,

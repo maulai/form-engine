@@ -1,8 +1,8 @@
 import { useState, type ReactElement } from "react";
-import type { FormComponent, FormProps } from "./form-component";
+import type { FormComponent, FormProps, GivenOf } from "./form-component";
 
-type TypesOf<Def> = NonNullable<Def extends { readonly "~types"?: infer X } ? X : never>;
-type ValueOf<Def> = TypesOf<Def> extends { value: infer V } ? V : never;
+// - what `open` takes: the record, or what the form's loader turns into it
+type ValueOf<Def> = GivenOf<Def>;
 
 /** Props fixed when the hook is called; the rest comes with `open(...)`. */
 export type DialogFormProps<Def, R> = Omit<FormProps<Def, R>, "value" | "open" | "onOpenChange" | "trigger" | "inline">;

@@ -23,6 +23,7 @@ export function narrowUnique(kind: Kind | undefined, config: unknown, own: unkno
 
 /**
  * Values for the unique columns of a new row: the first option no row uses yet.
+ * - Columns with `prefill: false` get none.
  * - `null`: some unique column has no free option left, the list cannot grow.
  * - Columns hidden for the new row (their `.if` fails) do not count.
  */
@@ -43,7 +44,8 @@ export function freeValues(
     const used = list.map((r) => getPath(r, column.key));
     const value = kind.options(configFor(column.def, args) as never).find((v) => !used.some((u) => Object.is(u, v)));
     if (value === undefined) return null;
-    free[column.key] = value;
+    // - `.unique({ prefill: false })`: still limits adding, but the new row starts empty
+    if (column.def.unique === true) free[column.key] = value;
   }
   return free;
 }

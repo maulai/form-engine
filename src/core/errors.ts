@@ -41,8 +41,11 @@ export const defaultErrorAdapter: ErrorAdapter = (error) => ({
 
 /** Errors split by where they can be shown. */
 export interface RoutedErrors {
-  /** Errors at a visible field, in the order of the form. */
-  readonly placed: readonly { readonly path: string; readonly message: string }[];
+  /**
+   * Errors at a visible field, in the order of the form.
+   * - `owner`: the field that shows it (`to` for `to.1`; the list for a row error without a column)
+   */
+  readonly placed: readonly { readonly path: string; readonly message: string; readonly owner: string }[];
   /** Errors without a visible field: shown in a summary, so a submit never fails silently. */
   readonly unplaced: readonly string[];
   /** Authored indexes of panels that contain an error. */
@@ -57,7 +60,7 @@ export interface RoutedErrors {
  */
 export function routeErrors(errors: FieldErrors, view: View): RoutedErrors {
   const visible = view.slots.filter((s) => s.visible);
-  const placed: { path: string; message: string }[] = [];
+  const placed: { path: string; message: string; owner: string }[] = [];
   const unplaced: string[] = [];
   const panels = new Set<number>();
 
@@ -67,7 +70,7 @@ export function routeErrors(errors: FieldErrors, view: View): RoutedErrors {
       // - deepest visible ancestor, e.g. the list for `items.2` without a column
       [...visible].sort((a, b) => b.path.length - a.path.length).find((s) => path !== "" && path.startsWith(`${s.path}.`));
     if (owner) {
-      placed.push({ path, message });
+      placed.push({ path, message, owner: owner.path });
       panels.add(owner.panel);
     } else unplaced.push(message);
   }

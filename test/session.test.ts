@@ -168,11 +168,11 @@ describe("error routing", () => {
       { "items.0.name": "Required", "items.0.qty": "Too small", company: "Hidden field", "": "Whole form", kind: "Pick one" },
       view,
     );
-    // - ordered like the form; `items.0.qty` has no column, the list takes it
+    // - ordered like the form; `items.0.qty` has no column, the list takes it (its owner)
     expect(routed.placed).toEqual([
-      { path: "kind", message: "Pick one" },
-      { path: "items.0.name", message: "Required" },
-      { path: "items.0.qty", message: "Too small" },
+      { path: "kind", message: "Pick one", owner: "kind" },
+      { path: "items.0.name", message: "Required", owner: "items.0.name" },
+      { path: "items.0.qty", message: "Too small", owner: "items" },
     ]);
     expect(routed.unplaced).toEqual(["Hidden field", "Whole form"]);
     expect([...routed.panels]).toEqual([1, 0]);
@@ -190,8 +190,25 @@ describe("single option", () => {
     }));
     const session = new Session({ hidden: "empty-if-seen", collapseSingleOption: true }, choice);
     const values = { company: "", other: "" };
-    expect(session.updates(evaluate({ spec, values }), values)).toEqual([{ path: "company", value: "only" }]);
+    expect(session.updates(evaluate({ spec, values }), values)).toEqual([{ path: "company", value: "only", picked: true }]);
     const off = new Session({ hidden: "empty-if-seen", collapseSingleOption: false }, choice);
     expect(off.updates(evaluate({ spec, values }), values)).toEqual([]);
+  });
+
+  test("bulk editing: a mixed choice is never filled with its only option", () => {
+    const { spec } = pickForm(s, (f) => ({ sections: [{ fields: { company: f.pick("Company", ["only"]) } }] }));
+    const session = new Session({ hidden: "empty-if-seen", collapseSingleOption: true }, choice);
+    const values = { company: "", other: "" };
+    expect(session.updates(evaluate({ spec, values }), values, undefined, (p) => p === "company")).toEqual([]);
+  });
+
+  test("nothing is written below a `null` object: a block switched off stays off", () => {
+    const nested = z.object({ address: z.object({ country: z.string() }).nullable() });
+    const { spec } = pickForm(nested, (f) => ({ sections: [{ fields: { "address.country": f.pick("Country", ["DE"]) } }] }));
+    const session = new Session({ hidden: "empty-if-seen", collapseSingleOption: true }, choice);
+    const off = { address: null };
+    expect(session.updates(evaluate({ spec, values: off }), off)).toEqual([]);
+    const on = { address: { country: "" } };
+    expect(session.updates(evaluate({ spec, values: on }), on)).toEqual([{ path: "address.country", value: "DE", picked: true }]);
   });
 });

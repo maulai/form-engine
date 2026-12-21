@@ -1,4 +1,4 @@
-import type { Args, Content, Dyn, DynContent, RowArgs, RowOf } from "./args";
+import type { Args, Content, Dyn, DynContent, RowArgs, RowOf, ValueIn } from "./args";
 import { FieldBuilder, type AnyField, type Bindable, type Field, type FieldDef } from "./field";
 import { RESERVED_KINDS, type Kinds, type ReservedKind } from "./kind";
 import type { Element, Path, PathValue, RowsPath } from "./path";
@@ -43,7 +43,11 @@ export type AddOption<R, LA> = string | false | { readonly label: string; readon
 export interface RowsOptions<R, A> {
   /** Presentation; the kit decides the default. */
   readonly as?: "table" | "cards" | "inline";
-  /** Add button; a function decides per case (`false` = none). */
+  /**
+   * Add button; a function decides per case (`false` = none). Without `add`, a list gets the
+   * default button only when it has no picker: rows of a list with a picker come from the
+   * picker (a free row through `picker.custom`), an empty row would lack what the picker fills.
+   */
   readonly add?: AddOption<R, ListArgs<A>> | ((args: ListArgs<A>) => AddOption<R, ListArgs<A>>);
   readonly sortable?: boolean;
   readonly removable?: boolean | ((args: A) => boolean);
@@ -75,19 +79,32 @@ export interface PickerOptions<Item, R, A> {
   readonly toRow: (item: Item, args: A) => Partial<R>;
   /** What the picker shows per item (kit content). */
   readonly label: (item: Item) => Content;
+  /** Second line per item (a variant, a stock level). */
+  readonly caption?: (item: Item) => Content;
   /** Searchable text per item; default: the label when it is a string. */
   readonly search?: (item: Item) => string;
   /** Row path holding the item key: items already in the list are disabled. */
   readonly unique?: Path<R>;
-  /** `"sidebar"`: left column of the dialog (without panels); `"inline"`: above the rows. Default: `"inline"`. */
+  /**
+   * `"sidebar"`: left column of the dialog (without panels); `"inline"`: above the rows. Default: `"inline"`.
+   * - A sidebar stays while its list is hidden (disabled, no items): the dialog keeps its size.
+   */
   readonly placement?: "sidebar" | "inline";
-  readonly placeholder?: string;
-  /** Text when nothing matches. */
-  readonly empty?: string;
+  readonly placeholder?: Dyn<string | undefined, A>;
+  /** Text when nothing matches (or there is nothing to pick). */
+  readonly empty?: Dyn<string | undefined, A>;
   /** Extra entry that adds a row not taken from the items. */
   readonly custom?: { readonly label: string; readonly row: (args: A) => Partial<R> };
-  /** Picking is disabled (e.g. until a customer is chosen). */
-  readonly disabled?: (args: A) => boolean;
+  /**
+   * Picking is disabled (e.g. until a customer is chosen).
+   * - `true` disables, a string disables and says why ("Choose a customer first").
+   */
+  readonly disabled?: (args: A) => boolean | string | undefined;
+  /**
+   * Single items that cannot be picked right now (no stock, already booked elsewhere).
+   * - `true` blocks, a string blocks and says why; `false` / `undefined` allows.
+   */
+  readonly itemDisabled?: (item: Item, args: A) => boolean | string | undefined;
 }
 
 /** A picker for a list of `R`; the phantom checks that its rows fit the list. */
@@ -111,6 +128,14 @@ interface Builtins<K extends Kinds, T, C, P, A, S> {
     // - rejects cases for values the path cannot hold
     cases: Cases & Record<Exclude<keyof Cases, CaseKey<PathValue<S, Q>>>, never>,
   ): Field<CaseValue<Cases>, A, S>;
+  /**
+   * The same, switched by a derived value (a mode from the context, not a path).
+   * - `select` returning `undefined` / `null` (or a value without a case) hides the field.
+   */
+  when<Key extends string | number | boolean, Cases extends { [V in `${Key}`]?: AnyField }>(
+    select: (args: A) => Key | null | undefined,
+    cases: Cases & Record<Exclude<keyof Cases, `${Key}`>, never>,
+  ): Field<CaseValue<Cases>, A, S>;
 
   /**
    * A list of rows.
@@ -120,9 +145,21 @@ interface Builtins<K extends Kinds, T, C, P, A, S> {
     // - R comes from the path the list is bound to, never from the columns
     // - a list inside a row gets that row as `parent`
     // - X: the columns as written; free keys are allowed for content (`total: r.display(...)`)
-    columns: (r: Factory<K, T, C, P, RowArgs<T, C, P, R, RowOf<A>>, R>) => X & Columns<R, X>,
-    options?: NoInfer<RowsOptions<R, RowArgs<T, C, P, R, RowOf<A>>>>,
+    columns: (r: Factory<K, T, C, P, RowArgs<T, C, P, R, RowOf<A>, ValueIn<A>>, R>) => X & Columns<R, X>,
+    options?: NoInfer<RowsOptions<R, RowArgs<T, C, P, R, RowOf<A>, ValueIn<A>>>>,
   ): Rows<R, A, S>;
+  /**
+   * The same, typed by the path written first: needed when modifiers follow (`.label()`, `.if()`, `.hint()`).
+   * - With a modifier the path's type no longer reaches `rows` (a TypeScript limit): name it here.
+   * - `items: f.rows("items", (r) => ({ … })).label("Items")`
+   */
+  rows<Q extends RowsPath<S>, X>(
+    path: Q,
+    columns: (
+      r: Factory<K, T, C, P, RowArgs<T, C, P, Element<PathValue<S, Q>>, RowOf<A>, ValueIn<A>>, Element<PathValue<S, Q>>>,
+    ) => X & Columns<Element<PathValue<S, Q>>, X>,
+    options?: NoInfer<RowsOptions<Element<PathValue<S, Q>>, RowArgs<T, C, P, Element<PathValue<S, Q>>, RowOf<A>, ValueIn<A>>>>,
+  ): Rows<Element<PathValue<S, Q>>, A, S>;
 
   /**
    * A picker for `rows(..., { picker })`: pick items, each becomes a row.
@@ -162,6 +199,17 @@ type KindBuilders<K extends Kinds, A, S> = {
     : never;
 };
 
+/**
+ * The row factory of a list of `R`: type of a column set shared by several forms.
+ * - `const parts = (r: RowFactory<typeof kinds, Part>) => ({ name: r.text("Name") })`,
+ *   then `f.rows((r) => ({ ...parts(r), extra: r.text("Extra") }))` in each form.
+ * - Its callbacks see the row typed, and `ctx` / `props` when given (`RowFactory<K, R, Ctx, Props>`);
+ *   `values` stays open (any form).
+ */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export type RowFactory<K extends Kinds, R, C = any, P = any> = Factory<K, any, C, P, RowArgs<any, C, P, R, any, any>, R>;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
 /** Arguments of a list created in scope `A`: form arguments, plus `parent` when `A` is a row. */
 export type ListArgsIn<A> = Omit<A, "row" | "index" | "parent"> & { readonly parent: RowOf<A> };
 
@@ -180,9 +228,19 @@ export interface Entry {
   readonly def: FieldDef;
 }
 
-/** Turn a field map into ordered entries. */
+/**
+ * Turn a field map into ordered entries.
+ * - `f.rows("items", …)` must sit under the key `items`: the path typed its rows.
+ */
 export function entries(map: Record<string, AnyField | undefined>): Entry[] {
-  return Object.entries(map).flatMap(([key, field]) => (field ? [{ key, def: field.def }] : []));
+  return Object.entries(map).flatMap(([key, field]) => {
+    if (!field) return [];
+    const path = (field.def.config as { path?: unknown } | undefined)?.path;
+    if (field.def.kind === "rows" && typeof path === "string" && path !== key) {
+      throw new Error(`form-engine: f.rows("${path}", …) sits under "${key}"; the path must match its key`);
+    }
+    return [{ key, def: field.def }];
+  });
 }
 
 /**
@@ -201,17 +259,22 @@ export function createFactory<K extends Kinds>(kinds: K): Factory<K, unknown, un
       field({ kind: name, label: label as FieldDef["label"], config: k.setup?.(...params) });
   }
 
-  factory.when = (path: string, cases: Record<string, FieldBuilder | undefined>) =>
+  factory.when = (by: string | ((args: never) => unknown), cases: Record<string, FieldBuilder | undefined>) =>
     field({
       kind: "when",
       cases: {
-        path,
+        ...(typeof by === "function" ? { select: by } : { path: by }),
         fields: Object.fromEntries(Object.entries(cases).flatMap(([v, c]) => (c ? [[v, c.def]] : []))),
       },
     });
 
-  factory.rows = (columns: (r: unknown) => Record<string, FieldBuilder | undefined>, options?: RowsOptions<unknown, never>) =>
-    field({ kind: "rows", config: { columns: entries(columns(factory) as never), options: options ?? {} } });
+  type ColumnsFn = (r: unknown) => Record<string, FieldBuilder | undefined>;
+  // - the path form only types the rows: at runtime the key in the field map is the path
+  factory.rows = (first: string | ColumnsFn, second?: ColumnsFn | RowsOptions<unknown, never>, third?: RowsOptions<unknown, never>) => {
+    const [columns, options] = typeof first === "string" ? [second as ColumnsFn, third] : [first, second as RowsOptions<unknown, never> | undefined];
+    const config = { columns: entries(columns(factory) as never), options: options ?? {}, ...(typeof first === "string" && { path: first }) };
+    return field({ kind: "rows", config });
+  };
 
   // - the path form only types the rows: at runtime both forms carry just the options
   factory.picker = (pathOrOptions: unknown, options?: unknown) => ({ options: typeof pathOrOptions === "string" ? options : pathOrOptions });

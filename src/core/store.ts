@@ -24,6 +24,8 @@ export interface FormStore<T> {
   set(path: string, value: unknown): void;
   /** Start over: new initial values, no errors, nothing touched, new row keys. */
   reset(values: T): void;
+  /** Take the current values at `paths` as initial ones (defaults that arrive later): not dirty there. */
+  adopt(paths: readonly string[]): void;
   touch(path: string): void;
   /**
    * Replace errors.
@@ -208,6 +210,11 @@ export function createStore<T>(initialValues: T): FormStore<T> {
       rowKeys = new Map();
       state = { values, initial: values, errors: {}, touched: new Set(), submitted: false };
       notify();
+    },
+    adopt(paths) {
+      let initial = state.initial;
+      for (const path of paths) initial = setPath(initial, path, getPath(state.values, path));
+      if (initial !== state.initial) update({ initial });
     },
     touch(path) {
       if (state.touched.has(path)) return;

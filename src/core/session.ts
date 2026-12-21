@@ -37,6 +37,8 @@ export function schemaInfo(adapter: SchemaAdapter | undefined, schema: StandardS
 export interface ValueUpdate {
   readonly path: string;
   readonly value: unknown;
+  /** The only option of a choice: a default the binding applies, with its reactions. */
+  readonly picked?: true;
 }
 
 /**
@@ -81,9 +83,12 @@ export class Session {
    * - Visible choice fields with exactly one option and an empty value get that option.
    * - `"empty-if-seen"`: fields that were seen and are now hidden everywhere get their empty value.
    *   They leave the seen set, so they are cleared once, not on every evaluation.
+   * - Nothing is written below an object that is `null` (or missing, for clearing):
+   *   that would recreate an object the user switched off.
    * - `keyOf`: identity of a path across row moves (the store's `keyedPath`); default: the path.
+   * - `mixed`: paths whose records differ (bulk editing): never filled with the only option.
    */
-  updates(view: View, values: unknown, keyOf: (path: string) => string = (p) => p): ValueUpdate[] {
+  updates(view: View, values: unknown, keyOf: (path: string) => string = (p) => p, mixed?: (path: string) => boolean): ValueUpdate[] {
     const updates: ValueUpdate[] = [];
     for (const slot of view.slots) {
       const current = getPath(values, slot.path);
@@ -92,10 +97,12 @@ export class Session {
         continue;
       }
       if (!slot.visible) continue;
+      // - writing below a `null` object would bring the object back (the user switched it off)
+      if (parentOf(values, slot.path) === null || mixed?.(slot.path)) continue;
       const only = this.single(slot.def.kind, slot.config);
       if (!only || Object.is(current, only.value)) continue;
       if (current === undefined || Object.is(current, emptyValueOf(slot.path, slot.def, this.kinds, this.schema))) {
-        updates.push({ path: slot.path, value: only.value });
+        updates.push({ path: slot.path, value: only.value, picked: true });
       }
     }
 
@@ -113,6 +120,8 @@ export class Session {
       if (!clearing || slot.fixed || visible.has(slot.path) || !this.seen.has(key) || cleared.has(slot.path)) continue;
       cleared.add(slot.path);
       this.seen.delete(key);
+      // - below a missing or `null` object the value is gone already; writing would recreate the object
+      if (parentOf(values, slot.path) == null) continue;
       const empty = emptyValueOf(slot.path, slot.def, this.kinds, this.schema);
       if (!Object.is(getPath(values, slot.path), empty)) updates.push({ path: slot.path, value: empty });
     }
@@ -137,4 +146,10 @@ export class Session {
 /** Paths visible in at least one slot (a read-only twin keeps a hidden input's value). */
 function visiblePaths(slots: readonly Slot[]): Set<string> {
   return new Set(slots.flatMap((s) => (s.visible ? [s.path] : [])));
+}
+
+/** Value of the object holding `path`; `{}` (present) for top-level paths. */
+function parentOf(values: unknown, path: string): unknown {
+  const dot = path.lastIndexOf(".");
+  return dot < 0 ? values ?? {} : getPath(values, path.slice(0, dot));
 }

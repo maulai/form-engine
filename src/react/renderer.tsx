@@ -1,10 +1,11 @@
-import { createContext, memo, useContext, useMemo, type ComponentType, type ReactNode } from "react";
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import {
   CONTENT_KINDS,
   equal,
   freeValues,
   getPath,
   passes,
+  resolve,
   singleOption,
   type Controller,
   type Entry,
@@ -13,13 +14,14 @@ import {
   type Hint,
   type PanelStatus,
   type Tone,
+  type Dyn,
   type RowView,
   type SectionView,
 } from "../core";
 import { useKindCheck } from "./control";
 import { FieldContext, useFormContext } from "./context";
-import { useControllerState, useStore } from "./hooks";
-import type { FieldProps, HintView, PanelStatusView, ReadProps } from "./types";
+import { useControllerState, useSelector, useStore } from "./hooks";
+import type { BulkFieldView, FieldProps, HintView, PanelStatusView, ReadProps } from "./types";
 
 // ── memo ───────────────────────────────────────────────────────────────────
 
@@ -44,10 +46,15 @@ export function sameField(a: FieldView, b: FieldView): boolean {
     a.wide === b.wide &&
     a.readOnly === b.readOnly &&
     Object.is(a.content, b.content) &&
+    Object.is(a.inherited, b.inherited) &&
+    sameReveals(a.reveals, b.reveals) &&
     a.rowsOptions === b.rowsOptions &&
     sameRows(a.rows, b.rows)
   );
 }
+
+const sameReveals = (a: FieldView["reveals"], b: FieldView["reveals"]) =>
+  a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((r, i) => r.path === b[i]!.path && r.label === b[i]!.label));
 
 function sameRows(a: readonly RowView[] | undefined, b: readonly RowView[] | undefined): boolean {
   if (a === b) return true;
@@ -68,7 +75,9 @@ export const FieldHost = memo(function FieldHost({ field }: { field: FieldView }
 
 function FieldFrameHost({ field }: { field: FieldView }) {
   const { controller, kit, idOf } = useFormContext();
-  const error = useStore((s) => s.errors[field.path]);
+  // - own error and errors below the path (`to.1`, `text.de`): the frame shows the first, the control gets all
+  const errors = useStore((s) => errorsAt(s.errors, field.path), equal);
+  const error = errors.own ?? Object.values(errors.below)[0];
   const id = idOf(field.path);
   const { FieldFrame } = kit.layout;
   // - a choice with exactly one option is no choice: the engine selected it, show it read-only
@@ -76,6 +85,83 @@ function FieldFrameHost({ field }: { field: FieldView }) {
   const readOnly = field.readOnly || single;
   const row = useContext(RowPlace);
 
+  // - empty: what `.inherits()` and `.revealable()` react to (the path's empty value, not just "")
+  // - hot path: plain fields (no inherit, no reveal) skip these subscriptions' work entirely
+  //   (a no-op subscription: no listener per plain field on every change)
+  const special = field.inherited !== undefined || field.def.reveal !== undefined || field.reveals !== undefined;
+  const storeSub = special ? controller.store.subscribe : NO_SUBSCRIBE;
+  const empty = special ? controller.emptyValue(field.path, field.def) : undefined;
+  const isEmpty = useSelector(storeSub, controller.store.getState, (s) => special && isEmptyAt(s.values, field.path, empty));
+  const revealed = useSelector(special ? controller.subscribe : NO_SUBSCRIBE, controller.getState, (s) => (special ? s.revealed : NO_PATHS));
+  // - `.revealable()` fields that point here and are still collapsed: buttons next to the label
+  const collapsedHere = useSelector(
+    storeSub,
+    controller.store.getState,
+    (s) => (field.reveals ? field.reveals.map((r) => isEmptyAt(s.values, r.path, controller.emptyValue(r.path, r.def))) : NO_FLAGS),
+    sameFlags,
+  );
+  const actions = (field.reveals ?? [])
+    .filter((r, i) => collapsedHere[i] && !revealed.has(r.path) && !readOnly)
+    .map((r) => ({ label: r.label, onClick: () => controller.reveal(r.path) }));
+
+  // - this field collapsed: its button sits at another field (`at`) or stands alone in its frame
+  const reveal = field.def.reveal;
+  const collapsed = reveal !== undefined && isEmpty && !revealed.has(field.path);
+  const [overriding, setOverriding] = useState(false);
+  // - `.inherits()`: the last value this field's control wrote; an empty value from elsewhere
+  //   (an effect, a reset) ends overriding, the user clearing the input does not
+  const written = useRef<unknown>(undefined);
+  useLayoutEffect(() => {
+    if (!isEmpty || !overriding || field.inherited === undefined) return;
+    if (!Object.is(controller.store.get(field.path), written.current)) setOverriding(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEmpty]);
+  const bulk = useBulk(field, id, readOnly);
+  if (collapsed && (reveal.at !== undefined || readOnly)) return null;
+
+  const context = { path: field.path, id, readOnly, scope: field.scope, ...(field.index !== undefined && { index: field.index }), ...(field.parentScope !== undefined && { parentScope: field.parentScope }) };
+  const input = (
+    <Input
+      field={field}
+      id={id}
+      readOnly={readOnly}
+      invalid={error !== undefined}
+      errors={errors.below}
+      onBlur={() => controller.blur(field.path)}
+      {...(bulk?.state === "mixed" && { mixed: true })}
+      {...(field.inherited !== undefined && { onWrite: (value: unknown) => (written.current = value) })}
+    />
+  );
+
+  let body: ReactNode;
+  if (field.kind === "display" || field.kind === "note") body = field.content as ReactNode;
+  else if (collapsed) body = null;
+  else if (field.inherited === undefined) body = input;
+  else {
+    // - `.inherits()`: empty shows what applies; overriding shows the input with a way back
+    const inherited = isEmpty && !overriding;
+    const { Inherited } = kit.layout;
+    body = (
+      <Inherited
+        id={id}
+        mode={inherited ? "inherited" : "overridden"}
+        inherited={field.inherited as ReactNode}
+        readOnly={readOnly}
+        onOverride={() => setOverriding(true)}
+        onReset={() => {
+          controller.change(field.path, empty);
+          setOverriding(false);
+        }}
+        overrideLabel={kit.messages.override}
+        resetLabel={kit.messages.useInherited}
+      >
+        {inherited ? undefined : input}
+      </Inherited>
+    );
+  }
+
+  const ownAction = collapsed ? [{ label: reveal.label, onClick: () => controller.reveal(field.path) }] : [];
+  const allActions = [...ownAction, ...actions];
   return (
     <FieldFrame
       id={id}
@@ -85,23 +171,72 @@ function FieldFrameHost({ field }: { field: FieldView }) {
       place={row ? "row" : "form"}
       {...(row?.as !== undefined && { as: row.as })}
       {...(field.label !== undefined && !kit.kinds[field.kind]?.labelInside && { label: field.label })}
-      {...(field.hint !== undefined && { hint: hintView(field.hint) })}
+      {...(field.hint !== undefined && !collapsed && { hint: hintView(field.hint) })}
       {...(error !== undefined && { error })}
       {...(controller.required(field.path) && { required: true })}
+      {...(allActions.length > 0 && { actions: allActions })}
+      {...(bulk && { bulk })}
     >
       {/* - content gets the field context too: hooks like useRowArgs work inside display/note */}
-      <FieldContext.Provider value={{ path: field.path, id, readOnly, scope: field.scope, ...(field.index !== undefined && { index: field.index }), ...(field.parentScope !== undefined && { parentScope: field.parentScope }) }}>
-        {field.kind === "display" || field.kind === "note" ? (
-          (field.content as ReactNode)
-        ) : (
-          <Input field={field} id={id} readOnly={readOnly} invalid={error !== undefined} onBlur={() => controller.blur(field.path)} />
-        )}
-      </FieldContext.Provider>
+      <FieldContext.Provider value={context}>{body}</FieldContext.Provider>
     </FieldFrame>
   );
 }
 
-function Input({ field, id, readOnly, invalid, onBlur }: { field: FieldView; id: string; readOnly: boolean; invalid: boolean; onBlur: () => void }) {
+/**
+ * Bulk editing: the field's state across the records (form-level fields only).
+ * - Subscribes only in a bulk session; elsewhere a no-op (hot path).
+ */
+function useBulk(field: FieldView, id: string, readOnly: boolean): BulkFieldView | undefined {
+  const { controller, kit } = useFormContext();
+  const active = controller.getState().bulk !== undefined && !field.scope;
+  const view = useSelector(
+    active ? controller.subscribe : NO_SUBSCRIBE,
+    controller.getState,
+    (s) => {
+      if (!active || !s.bulk) return undefined;
+      const state = s.bulk.set.has(field.path) ? "set" : s.bulk.mixed.has(field.path) ? "mixed" : "same";
+      return { total: s.bulk.total, state, values: state === "mixed" ? s.bulk.mixed.get(field.path) : undefined } as const;
+    },
+    equal,
+  );
+  if (!view) return undefined;
+  const Read = kit.kinds[field.kind]?.read as ComponentType<ReadProps<unknown, unknown>> | undefined;
+  return {
+    total: view.total,
+    state: view.state,
+    ...(view.values && {
+      values: view.values.map((v, i) => ({
+        value: v.value,
+        count: v.count,
+        ...(Read && { display: <Read id={`${id}-bulk-${i}`} value={v.value} config={field.config} /> }),
+      })),
+    }),
+    ...(!readOnly && view.state === "set" && { onReset: () => controller.reset(field.path) }),
+    ...(!readOnly && view.state !== "set" && { onClear: () => controller.change(field.path, controller.emptyValue(field.path, field.def)) }),
+  };
+}
+
+/** Whether the value at `path` is missing or the path's empty value. */
+function isEmptyAt(values: unknown, path: string, empty: unknown): boolean {
+  const value = getPath(values, path);
+  return value === undefined || value === null || equal(value, empty);
+}
+
+interface InputProps {
+  readonly field: FieldView;
+  readonly id: string;
+  readonly readOnly: boolean;
+  readonly invalid: boolean;
+  readonly errors: Readonly<Record<string, string>>;
+  readonly onBlur: () => void;
+  /** Told about every value the control writes (before the change). */
+  readonly onWrite?: (value: unknown) => void;
+  /** Bulk: the records differ here. */
+  readonly mixed?: boolean;
+}
+
+function Input({ field, id, readOnly, invalid, errors, onBlur, onWrite, mixed }: InputProps) {
   const { controller, kit } = useFormContext();
   const raw = useStore((s) => getPath(s.values, field.path));
   const kind = kit.kinds[field.kind];
@@ -109,8 +244,9 @@ function Input({ field, id, readOnly, invalid, onBlur }: { field: FieldView; id:
   if (!kind && !custom) throw new Error(`form-engine: unknown kind "${field.kind}" at "${field.path}"`);
   useKindCheck(field.kind, id);
 
-  // - missing values render as the kind's empty value: inputs stay controlled
-  const value = raw === undefined ? kind?.empty : raw;
+  // - the path's empty value (schema adapter, else the kind's); missing values render as it: inputs stay controlled
+  const empty = controller.emptyValue(field.path, field.def);
+  const value = raw === undefined ? empty : raw;
   const common = {
     id,
     value,
@@ -125,10 +261,16 @@ function Input({ field, id, readOnly, invalid, onBlur }: { field: FieldView; id:
   return (
     <Component
       {...common}
-      onChange={(next) => controller.change(field.path, next)}
+      empty={empty}
+      onChange={(next) => {
+        onWrite?.(next);
+        controller.change(field.path, next);
+      }}
       onBlur={onBlur}
       readOnly={readOnly}
       invalid={invalid}
+      {...(mixed && { mixed: true })}
+      {...(Object.keys(errors).length > 0 && { errors })}
       {...(field.placeholder !== undefined && { placeholder: field.placeholder })}
     />
   );
@@ -184,7 +326,8 @@ function RowsHost({ field }: { field: FieldView }) {
     },
     equal,
   );
-  const canAdd = !field.readOnly && add !== false && free !== null && (options.max === undefined || count < options.max);
+  const canAdd =
+    !field.readOnly && add !== false && (add !== undefined || !options.picker) && free !== null && (options.max === undefined || count < options.max);
   const canRemove = !field.readOnly && (options.min === undefined || count > options.min);
 
   // - a predicate may read the row: re-evaluated when any row value changes, re-renders only when a result flips
@@ -201,11 +344,35 @@ function RowsHost({ field }: { field: FieldView }) {
   // - sidebar pickers live in the dialog's left column, unless panels need it for navigation
   const picker = options.picker && (options.picker.options.placement !== "sidebar" || navigation) ? <PickerHost field={field} /> : undefined;
 
+  // - `.revealable()` on a list: while empty and not opened, only its button (here or at `at`)
+  const reveal = field.def.reveal;
+  const revealed = useControllerState((s) => (reveal ? s.revealed.has(field.path) : false));
+  const collapsed = reveal !== undefined && count === 0 && !revealed;
+
   const newRow = () => {
     // - `.unique()` columns start at their first free value; an explicit row wins
     const patch = typeof add === "object" && add.row ? (add.row as (a: unknown) => object)(listArgsOf(controller, field)) : {};
     return emptyRow({ ...free, ...patch });
   };
+
+  const bulk = useBulk(field, idOf(field.path), field.readOnly);
+
+  if (collapsed) {
+    if (reveal.at !== undefined || field.readOnly) return null;
+    const { FieldFrame } = kit.layout;
+    return (
+      <FieldFrame
+        id={idOf(field.path)}
+        kind="rows"
+        wide={field.wide}
+        readOnly={false}
+        place="form"
+        actions={[{ label: reveal.label, onClick: () => controller.reveal(field.path) }]}
+      >
+        {null}
+      </FieldFrame>
+    );
+  }
 
   return (
     <Rows
@@ -242,6 +409,7 @@ function RowsHost({ field }: { field: FieldView }) {
       {...(error !== undefined && { error })}
       {...(picker && !field.readOnly && { picker })}
       {...(summary !== undefined && { summary })}
+      {...(bulk && { bulk })}
     />
   );
 }
@@ -252,6 +420,11 @@ function SummaryHost({ field, summary }: { field: FieldView; summary: (args: unk
 }
 
 const NO_FLAGS: boolean[] = [];
+const NO_KEYS: string[] = [];
+const NO_PATHS: ReadonlySet<string> = new Set();
+const NO_BLOCKED: readonly (boolean | string | undefined)[] = [];
+const NO_SUBSCRIBE = () => () => {};
+const NO_ERRORS: { own?: string; below: Record<string, string> } = { below: {} };
 const NO_FREE: Record<string, unknown> = {};
 const sameFlags = (a: boolean[], b: boolean[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -262,48 +435,78 @@ type PickerDef = {
   readonly key: (item: unknown) => string;
   readonly toRow: (item: unknown, args: unknown) => unknown;
   readonly label: (item: unknown) => unknown;
+  readonly caption?: (item: unknown) => unknown;
   readonly search?: (item: unknown) => string;
   readonly unique?: string;
   readonly placement?: "sidebar" | "inline";
-  readonly placeholder?: string;
-  readonly empty?: string;
+  readonly placeholder?: Dyn<string | undefined, never>;
+  readonly empty?: Dyn<string | undefined, never>;
   readonly custom?: { readonly label: string; readonly row: (args: unknown) => unknown };
-  readonly disabled?: (args: unknown) => boolean;
+  readonly disabled?: (args: unknown) => boolean | string | undefined;
+  readonly itemDisabled?: (item: unknown, args: unknown) => boolean | string | undefined;
 };
 
 /**
  * The picker of a list: items → rows.
  * - Re-reads items whenever their keys change (context, filters by values).
  * - Items whose key is already in the list (`unique`) are disabled.
+ * - `hidden`: the list is hidden (a sidebar that keeps its place): disabled, no items.
  */
-export function PickerHost({ field }: { field: FieldView }) {
+export function PickerHost({ field, hidden = false }: { field: FieldView; hidden?: boolean }) {
   const { controller, kit } = useFormContext();
   const o = field.rowsOptions?.picker?.options as PickerDef | undefined;
   const emptyRow = useEmptyRow(field);
   const argsWith = (values: unknown) => listArgsOf(controller, field, values);
 
-  const keys = useStore((s) => (o ? o.items(argsWith(s.values)).map(o.key) : []), sameStrings);
+  const keys = useStore((s) => (o && !hidden ? o.items(argsWith(s.values)).map(o.key) : NO_KEYS), sameStrings);
   const used = useStore((s) => {
     if (!o?.unique) return [];
     const list = getPath(s.values, field.path);
     return (Array.isArray(list) ? list : []).map((row) => String(getPath(row, o.unique!)));
   }, sameStrings);
-  const disabled = useStore((s) => o?.disabled?.(argsWith(s.values)) ?? false);
+  // - a string says why; a hidden or read-only list cannot be picked into, but keeps the form's reason
+  const block = useStore((s) => {
+    const own = o?.disabled?.(argsWith(s.values));
+    return hidden || field.readOnly ? (typeof own === "string" ? own : true) : (own ?? false);
+  });
+  const texts = useStore(
+    (s) => {
+      const args = argsWith(s.values) as never;
+      return [o?.placeholder === undefined ? undefined : resolve(o.placeholder, args), o?.empty === undefined ? undefined : resolve(o.empty, args)] as const;
+    },
+    equal,
+  );
+  // - per item: re-evaluated on every change (stock, values), re-renders only when a result changes
+  const blocked = useStore(
+    (s) => {
+      if (!o?.itemDisabled || hidden) return NO_BLOCKED;
+      const args = argsWith(s.values);
+      return o.items(args).map((item) => o.itemDisabled!(item, args));
+    },
+    equal,
+  );
 
   const entries = useMemo(() => {
     if (!o) return [];
+    if (hidden) return [];
     const taken = new Set(used);
-    return o.items(listArgsOf(controller, field)).map((item) => {
+    return o.items(listArgsOf(controller, field)).map((item, i) => {
       const key = o.key(item);
       const label = o.label(item);
-      return { item, key, label: label as ReactNode, text: o.search?.(item) ?? (typeof label === "string" ? label : key), disabled: taken.has(key) };
+      // - taken (unique) or blocked by the form (`itemDisabled`; a string says why)
+      const block = blocked[i];
+      const reason = typeof block === "string" ? block : undefined;
+      const caption = o.caption?.(item);
+      return { item, key, label: label as ReactNode, ...(caption !== undefined && { caption: caption as ReactNode }), text: o.search?.(item) ?? (typeof label === "string" ? label : key), disabled: taken.has(key) || Boolean(block), ...(reason && { reason }) };
     });
     // - `keys` stands for the items: recompute when they change
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [o, keys, used]);
+  }, [o, keys, used, blocked, hidden]);
 
   if (!o) return null;
   const { Picker } = kit.layout;
+  const disabled = Boolean(block);
+  const [placeholder, empty] = texts;
   const append = (row: unknown) => controller.rows.append(field.path, emptyRow(row));
   return (
     <Picker
@@ -312,23 +515,14 @@ export function PickerHost({ field }: { field: FieldView }) {
       disabled={disabled}
       onPick={(key) => {
         const entry = entries.find((e) => e.key === key);
-        if (entry && !entry.disabled) append(o.toRow(entry.item, listArgsOf(controller, field)));
+        if (!disabled && entry && !entry.disabled) append(o.toRow(entry.item, listArgsOf(controller, field)));
       }}
-      {...(o.placeholder !== undefined && { placeholder: o.placeholder })}
-      {...(o.empty !== undefined && { empty: o.empty })}
-      {...(o.custom && { custom: { label: o.custom.label, onAdd: () => append(o.custom!.row(listArgsOf(controller, field))) } })}
+      {...(typeof block === "string" && { reason: block })}
+      {...(placeholder !== undefined && { placeholder })}
+      {...(empty !== undefined && { empty })}
+      {...(o.custom && !disabled && { custom: { label: o.custom.label, onAdd: () => append(o.custom!.row(listArgsOf(controller, field))) } })}
     />
   );
-}
-
-/** The first list in the active panel whose picker belongs in the dialog's left column. */
-export function sidebarPickerField(sections: readonly SectionView[]): FieldView | undefined {
-  for (const section of sections) {
-    for (const field of section.fields) {
-      if (field.kind === "rows" && !field.readOnly && field.rowsOptions?.picker?.options.placement === "sidebar") return field;
-    }
-  }
-  return undefined;
 }
 
 /** Errors at `items.<i>` or below it that no column shows, per row index. */
@@ -361,11 +555,9 @@ export function Sections({ sections }: { sections: readonly SectionView[] }) {
           {...(section.description !== undefined && { description: section.description })}
           {...(section.before !== undefined && { before: section.before as ReactNode })}
           {...(section.after !== undefined && { after: section.after as ReactNode })}
-        >
-          {section.fields.map((field) => (
-            <FieldHost key={field.path} field={field} />
-          ))}
-        </Section>
+          // - no visible field: no children, so the kit renders no empty grid
+          {...(section.fields.length > 0 && { children: section.fields.map((field) => <FieldHost key={field.path} field={field} />) })}
+        />
       ))}
     </>
   );
@@ -374,20 +566,81 @@ export function Sections({ sections }: { sections: readonly SectionView[] }) {
 export function PanelNavHost() {
   const { controller, kit } = useFormContext();
   const panels = useControllerState((s) => s.view.panels);
+  const lists = useControllerState((s) => s.view.lists);
+  const active = useControllerState((s) => s.view.activePanel);
   const invalid = useControllerState((s) => s.errorPanels);
   const { PanelNav } = kit.layout;
+  const listOf = (path: string) => lists?.find((l) => l.path === path);
+
+  // - a `ListPanel`'s rows: the navigation adds, moves and removes them like a list's rows
+  const removeOf = (p: (typeof panels)[number]) => {
+    const list = p.list && listOf(p.list.path);
+    if (!p.list || !list || list.readOnly) return undefined;
+    const { removable, min } = list.options as { removable?: boolean | ((a: unknown) => boolean); min?: number };
+    if (min !== undefined && list.count <= min) return undefined;
+    const row = getPath(controller.store.getState().values, `${p.list.path}.${p.list.index}`);
+    if (removable === false || (typeof removable === "function" && !removable({ ...listArgsOfList(controller), row, index: p.list.index }))) return undefined;
+    const { path, index } = p.list;
+    return () => {
+      controller.rows.remove(path, index);
+      if (active === list.base + index) controller.setPanel(index > 0 ? list.base + index - 1 : -1);
+    };
+  };
+
   return (
     <PanelNav
-      panels={panels.map((p) => ({
-        index: p.index,
-        name: p.name,
-        active: p.active,
-        invalid: invalid.has(p.index),
-        ...statusView(p.status, invalid.has(p.index), kit.messages.panelInvalid),
-      }))}
+      panels={panels.map((p) => {
+        const onRemove = removeOf(p);
+        return {
+          index: p.index,
+          name: p.name,
+          active: p.active,
+          invalid: invalid.has(p.index),
+          ...statusView(p.status, invalid.has(p.index), kit.messages.panelInvalid),
+          ...(p.list && { list: p.list.path }),
+          ...(onRemove && { onRemove }),
+        };
+      })}
       onSelect={controller.setPanel}
+      {...(lists && {
+        lists: lists.map((l) => {
+          const add = l.options.add as AddOption;
+          const max = (l.options as { max?: number }).max;
+          const canAdd = !l.readOnly && add !== false && (add !== undefined || !l.options.picker) && (max === undefined || l.count < max);
+          const newRow = () => {
+            const empty = Object.fromEntries(
+              l.columns.filter((c) => !CONTENT_KINDS.includes(c.def.kind)).map((c) => [c.key, controller.emptyValue(`${l.path}.${l.count}.${c.key}`, c.def)]),
+            );
+            const patch = typeof add === "object" && add.row ? (add.row as (a: unknown) => object)(listArgsOfList(controller)) : {};
+            return { ...empty, ...patch };
+          };
+          return {
+            key: l.path,
+            ...(l.label !== undefined && { label: l.label }),
+            addLabel: typeof add === "string" ? add : typeof add === "object" ? add.label : kit.messages.add,
+            ...(canAdd && {
+              onAdd: () => {
+                controller.rows.append(l.path, newRow());
+                controller.setPanel(l.base + l.count);
+              },
+            }),
+            ...(l.options.sortable &&
+              !l.readOnly && {
+                onMove: (from: number, to: number) => {
+                  controller.rows.move(l.path, from, to);
+                  if (active === l.base + from) controller.setPanel(l.base + to);
+                },
+              }),
+          };
+        }),
+      })}
     />
   );
+}
+
+/** Arguments of a `ListPanel`'s list callbacks (`add.row`, `removable`): form level. */
+function listArgsOfList(controller: Controller) {
+  return { ...controller.args(), values: controller.store.getState().values, parent: undefined };
 }
 
 
@@ -417,4 +670,15 @@ function statusView(status: PanelStatus | undefined, invalid: boolean, invalidHi
   const s = typeof status === "string" ? { state: status } : status;
   const tone: Tone = s.tone ?? (s.state === "complete" ? "success" : s.state === "incomplete" ? "warning" : "neutral");
   return { status: { state: s.state, tone, ...(s.hint !== undefined && { hint: s.hint }) } };
+}
+
+/** Errors of a field: the one at its path, and those below it keyed relative to it. */
+function errorsAt(errors: Record<string, string>, path: string): { own?: string; below: Record<string, string> } {
+  // - hot path: most of the time there are no errors at all
+  if (Object.keys(errors).length === 0) return NO_ERRORS;
+  const below: Record<string, string> = {};
+  const prefix = `${path}.`;
+  for (const [p, message] of Object.entries(errors)) if (p.startsWith(prefix)) below[p.slice(prefix.length)] = message;
+  const own = errors[path];
+  return own === undefined ? { below } : { own, below };
 }

@@ -26,6 +26,8 @@ export interface FieldProps<V, Config = undefined> {
   /** Unique per form instance; use it as the input's `id` (labels and focus rely on it). */
   readonly id: string;
   readonly value: V;
+  /** The empty value of this path (schema adapter, else the kind's `empty`): what clearing the control writes. */
+  readonly empty: V;
   readonly onChange: (value: V) => void;
   readonly onBlur: () => void;
   /** Also passed to the input, for kinds that render their label inline (checkbox, switch). */
@@ -33,7 +35,31 @@ export interface FieldProps<V, Config = undefined> {
   readonly placeholder?: string;
   readonly readOnly: boolean;
   readonly invalid: boolean;
+  /**
+   * Errors below this field's path, keyed relative to it (`{ "1": "…" }` for `to.1`, `{ de: "…" }` for `text.de`).
+   * - For controls with parts (lists of values, one text per language): mark the part.
+   * - The frame already shows the first of them; this is for the control itself.
+   */
+  readonly errors?: Readonly<Record<string, string>>;
+  /** Bulk editing: the records differ here and the user has not set it (show "mixed" as placeholder). */
+  readonly mixed?: boolean;
   readonly config: Config;
+}
+
+/**
+ * A field while several records are edited at once (`<Form.Bulk records={…} />`).
+ * - `"same"`: every record holds the value shown; `"mixed"`: they differ, the input is empty;
+ *   `"set"`: the user's value goes to all `total` records.
+ */
+export interface BulkFieldView {
+  readonly total: number;
+  readonly state: "same" | "mixed" | "set";
+  /** The records' values where they differ, most common first; `display` is the kind's read view, when it has one. */
+  readonly values?: readonly { readonly value: unknown; readonly count: number; readonly display?: ReactNode }[];
+  /** Back to every record's own value (`"set"`). */
+  readonly onReset?: () => void;
+  /** Empty the field for every record (`"same"` / `"mixed"`). */
+  readonly onClear?: () => void;
 }
 
 /** Read view of a kind (used when the field is read-only and the kind provides one). */
@@ -88,8 +114,24 @@ export interface PanelNavProps {
     readonly active: boolean;
     /** The panel contains a field with an error. */
     readonly invalid: boolean;
+    /** The panel is a row of the list `lists[].key` (a `ListPanel`). */
+    readonly list?: string;
+    /** Remove this row (a `ListPanel` that allows it). */
+    readonly onRemove?: () => void;
   }[];
   readonly onSelect: (index: number) => void;
+  /**
+   * The `ListPanel`s, in the order of the spec: their rows are the panels with `list === key`.
+   * - `onAdd` appends a row and opens its panel; `onMove` reorders rows (row indexes, not panel indexes).
+   */
+  readonly lists?: readonly {
+    readonly key: string;
+    /** The list's `.label()`: heading of its group. */
+    readonly label?: string;
+    readonly addLabel?: string;
+    readonly onAdd?: () => void;
+    readonly onMove?: (from: number, to: number) => void;
+  }[];
 }
 
 export interface SectionProps {
@@ -100,8 +142,9 @@ export interface SectionProps {
   /**
    * Field frames; lay them out in a grid, `wide` frames span the full width.
    * - How many columns is the kit's call (e.g. one in small dialogs, via a container query).
+   * - Missing when no field is visible (a section with only `before` / `after`): render no grid.
    */
-  readonly children: ReactNode;
+  readonly children?: ReactNode;
 }
 
 export interface FieldFrameProps {
@@ -117,6 +160,13 @@ export interface FieldFrameProps {
   readonly required?: boolean;
   readonly wide: boolean;
   readonly readOnly: boolean;
+  /**
+   * Buttons next to the label: `.revealable()` fields that are still collapsed (Cc, Bcc).
+   * - A collapsed field without `at` gets a frame with only its own action and no children.
+   */
+  readonly actions?: readonly { readonly label: string; readonly onClick: () => void }[];
+  /** Bulk editing: the state across the records, with reset and clear (fields at form level only). */
+  readonly bulk?: BulkFieldView;
   readonly children: ReactNode;
 }
 
@@ -151,6 +201,8 @@ export interface RowsProps {
   readonly picker?: ReactNode;
   /** Content below the rows (totals). */
   readonly summary?: ReactNode;
+  /** Bulk editing: the list as one value across the records (setting it replaces every record's list). */
+  readonly bulk?: BulkFieldView;
 }
 
 export interface SubmitButtonProps {
@@ -160,10 +212,15 @@ export interface SubmitButtonProps {
   readonly pending: boolean;
   /** A save just succeeded (shown for a moment). */
   readonly saved: boolean;
+  /** The form's own labels for `pending` / `saved` ("Sending …", "Sent"); else the kit's. */
+  readonly pendingLabel?: string;
+  readonly savedLabel?: string;
   readonly destructive: boolean;
   readonly icon?: unknown;
-  /** The form cannot be submitted yet (data loading). */
+  /** The form cannot be submitted (data loading, work in flight, `submit.disabled`). */
   readonly disabled: boolean;
+  /** Why, when the form says so (show it as a tooltip). */
+  readonly reason?: string;
 }
 
 export interface SummaryProps {
@@ -185,10 +242,14 @@ export interface PickerProps {
   readonly items: readonly {
     readonly key: string;
     readonly label: ReactNode;
+    /** Second line (`caption` of the picker). */
+    readonly caption?: ReactNode;
     /** Text to search in. */
     readonly text: string;
-    /** Already in the list (`unique`). */
+    /** Already in the list (`unique`) or blocked by the form (`itemDisabled`). */
     readonly disabled: boolean;
+    /** Why it is disabled, when the form says so (show it as a tooltip or second line). */
+    readonly reason?: string;
   }[];
   readonly onPick: (key: string) => void;
   readonly placement: "sidebar" | "inline";
@@ -196,8 +257,35 @@ export interface PickerProps {
   readonly empty?: string;
   /** Entry that adds a row not taken from the items. */
   readonly custom?: { readonly label: string; readonly onAdd: () => void };
-  /** Picking is not possible right now. */
+  /** Picking is not possible right now (also while the list is hidden). */
   readonly disabled: boolean;
+  /** Why, when the form says so ("Choose a customer first"). */
+  readonly reason?: string;
+}
+
+/** Loading the form's data failed (the context hook returned `loadFailed`). */
+export interface LoadErrorProps {
+  readonly message: string;
+  /** Set when the hook offers a retry. */
+  readonly retry?: () => void;
+  readonly retryLabel: string;
+}
+
+/**
+ * A field whose empty value inherits something (`.inherits()`).
+ * - `"inherited"`: show `inherited` and an override action; put `id` on it (focus target).
+ * - `"overridden"`: show `children` (the input) and an action back to the inherited value.
+ */
+export interface InheritedProps {
+  readonly id: string;
+  readonly mode: "inherited" | "overridden";
+  readonly inherited: ReactNode;
+  readonly readOnly: boolean;
+  readonly onOverride: () => void;
+  readonly onReset: () => void;
+  readonly overrideLabel: string;
+  readonly resetLabel: string;
+  readonly children?: ReactNode;
 }
 
 export interface AutosaveStatusProps {
@@ -220,6 +308,10 @@ export interface Layout {
   readonly Picker: ComponentType<PickerProps>;
   /** Placeholder while the form's data loads. */
   readonly Loading: ComponentType<object>;
+  /** A field with `.inherits()`: the inherited value, or the input with a way back. */
+  readonly Inherited: ComponentType<InheritedProps>;
+  /** Instead of the fields when loading failed; without it the message shows as a `Summary`. */
+  readonly LoadError?: ComponentType<LoadErrorProps>;
 }
 
 // ── texts ──────────────────────────────────────────────────────────────────
@@ -236,7 +328,13 @@ export interface Messages {
   readonly confirmAction: string;
   /** Hint of a panel that contains an error. */
   readonly panelInvalid: string;
+  /** `.inherits()`: leave the inherited value / go back to it. */
+  readonly override: string;
+  readonly useInherited: string;
   readonly cancel: string;
+  /** Load error without a message of its own; the retry button. */
+  readonly loadFailed: string;
+  readonly retry: string;
 }
 
 export const defaultMessages: Messages = {
@@ -249,7 +347,11 @@ export const defaultMessages: Messages = {
   confirmTitle: "Confirmation required",
   confirmAction: "Continue anyway",
   panelInvalid: "Check the highlighted fields",
+  override: "Override",
+  useInherited: "Use inherited",
   cancel: "Cancel",
+  loadFailed: "The form could not be loaded.",
+  retry: "Try again",
 };
 
 // ── kit ────────────────────────────────────────────────────────────────────

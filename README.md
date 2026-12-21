@@ -58,7 +58,8 @@ function TextField({ id, value, onChange, onBlur, readOnly, invalid, placeholder
 function SelectField({ id, value, onChange, readOnly, config }: FieldProps<string, { options: Options }>) { … }
 
 const layout: Layout = { Dialog, Inline, PanelNav, Section, FieldFrame, Rows, SubmitButton,
-                         Summary, ConfirmDialog, AutosaveStatus, Picker, Loading };
+                         Summary, ConfirmDialog, AutosaveStatus, Picker, Loading, Inherited,
+                         LoadError /* optional */ };
 
 export const { form } = createFormKit({
   kinds: {
@@ -81,7 +82,9 @@ export const { form } = createFormKit({
 - `kind(Component, setup?, { empty?, read?, options?, withOptions?, labelInside? })`; `labelInside`: the component renders
   its label itself (checkbox, switch), `FieldFrame` gets none
 - Value and config types come from `FieldProps<V, Config>`, so `f.money(...)` only fits number paths.
-- `FieldProps`: `id`, `value`, `onChange`, `onBlur`, `label`, `placeholder`, `readOnly`, `invalid`, `config`.
+- `FieldProps`: `id`, `value`, `empty` (the path's empty value: what clearing writes), `onChange`, `onBlur`, `label`, `placeholder`,
+  `readOnly`, `invalid`, `errors` (errors below the path keyed relative to it, e.g. `{ "1": … }` for one entry of a list), `mixed`
+  (bulk editing: the records differ here, e.g. a "mixed" placeholder), `config`.
 - An input renders the control only. Label, hint and error come from `FieldFrame`.
 - Spread `controlProps(props)` onto the control: `id`, `onBlur`, `readOnly`, `aria-invalid`, `placeholder` in one go.
   A kind that renders no element with `props.id` gets a console warning (once per kind): labels and
@@ -94,19 +97,24 @@ export const { form } = createFormKit({
 |---|---|
 | `Dialog` | `open`, `onOpenChange`, `trigger`, `title`, `size`; `nav` (panels) or `aside` (sidebar picker) → sidebar layout; `children`, `footer` |
 | `Inline` | the same without the dialog |
-| `Section` | `name`, `description`, `before`, `after`, children = field frames: a grid whose column count is the kit's call (`wide` spans all; e.g. one column in small dialogs via a container query) |
-| `FieldFrame` | `id`, `label`, `hint` (always `{ text, tone?, tooltip? }`), `error`, `required`, `wide`, `readOnly`, `place` (`"form"` or `"row"` + the list's `as`: e.g. no label in a table cell), children = the input |
-| `Rows` | `as` (table/cards/inline), `columns`, `rows[{ key, cells, error, onRemove }]`, `onAdd`, `onMove`, `picker`, `summary` |
-| `Picker` | `items[{ key, label, text, disabled }]`, `onPick`, `placement`, `custom`, `disabled` |
-| `SubmitButton` | `form` (use as the button's `form` attribute), `label`, `pending`, `saved`, `disabled`, `destructive` |
+| `Section` | `name`, `description`, `before`, `after`, children = field frames: a grid whose column count is the kit's call (`wide` spans all; e.g. one column in small dialogs via a container query); no children when no field is visible: render no grid |
+| `FieldFrame` | `id`, `label`, `hint` (always `{ text, tone?, tooltip? }`), `error`, `required`, `wide`, `readOnly`, `place` (`"form"` or `"row"` + the list's `as`: e.g. no label in a table cell), `actions` (buttons for collapsed `.revealable()` fields, next to the label), `bulk` (see "Bulk editing"), children = the input (`null` for a collapsed field) |
+| `Rows` | `as` (table/cards/inline), `columns`, `rows[{ key, cells, error, onRemove }]`, `onAdd`, `onMove`, `picker`, `summary`, `bulk` |
+| `Picker` | `items[{ key, label, caption, text, disabled, reason }]`, `onPick`, `placement`, `placeholder`, `empty`, `custom`, `disabled`, `reason` |
+| `SubmitButton` | `form` (use as the button's `form` attribute), `label`, `pending`, `saved`, `pendingLabel`, `savedLabel` (the form's own, else yours), `disabled`, `reason`, `destructive`, `icon` |
 | `PanelNav` | `panels[{ index, name, active, invalid, status }]`, `onSelect`; `status` is normalised `{ state, tone, hint? }`, an error in the panel makes it `incomplete` / `danger` with `messages.panelInvalid` |
+| `Inherited` | `.inherits()` fields: `mode` `"inherited"` (show `inherited`, an override control carrying `id` and `aria-label={overrideLabel}`) or `"overridden"` (show `children` = the input, a reset control) |
+| `LoadError` | optional: `message`, `retry`, `retryLabel` when the context hook reports `loadFailed`; without it the message shows as a `Summary` |
 | `Summary`, `ConfirmDialog`, `AutosaveStatus`, `Loading` | as named |
 
 ## 2. Forms
 
 ```ts
 form(schema, (f) => spec)                                         // short
-form(schema).props<P>().context(() => ctx).define((f) => spec)    // with own props / hook data
+form(schema).props<P>().value<V>().context(({ props, value, select }) => ctx).define((f) => spec)
+form(schema).value<Row>().load(({ value }) => record).context(…).define((f) => spec)
+// .props<P>(): own call-site props · .value<V>(): the record type (`value` in args, context hook, call site)
+// .load(…): the call site passes `Row` (a table row with the id), the loader returns the record to edit
 ```
 
 ### Spec
@@ -115,14 +123,15 @@ form(schema).props<P>().context(() => ctx).define((f) => spec)    // with own pr
 |---|---|
 | `title`, `description` | static or `({ values, ctx, props, edit }) => …`; every text may resolve to `undefined` (= none / the kit's default) |
 | `defaults(value, { ctx, props })` | values on open; annotate `value` to type the call site's `value` prop |
-| `sections: [{ name, description, if, fields, before, after }]` | or `panels: [{ name, if, status, sections }]` (sidebar navigation) |
+| `sections: [{ name, description, if, fields, before, after }]` | or `panels: [{ name, if, status, sections }]` (sidebar navigation); `fields` may be left out for content only |
 | `toInput(data, args)` | validated values → action input; `null` cancels |
 | `confirm: { retry: (data) => ({ ...data, force: true }), title, action }` | the server asked to confirm (error adapter): retry with these values |
-| `effects: [{ on: ["a", "b"], run: ({ values, set }) => set("c", …) }]` | when the user changes a watched value (or below it), recompute another; typed, no annotations |
-| `submit: { label, icon, destructive }`, `size`, `autosave: true \| ms`, `afterSubmit: "close" \| "reset" \| "keep"` | |
+| `effects: [{ on: ["a", "b"], run: ({ values, set, rows }) => set("c", …) }]` | when the user changes a watched value (or below it), recompute another; typed, no annotations; remove rows with `rows.remove(path, i)` (errors stay with their rows) |
+| `submit: { label, pending, done, disabled, icon, destructive }` | `pending` / `done`: the button while and after saving ("Sending …", "Sent"); `disabled: ({ values }) => … \| "why"` blocks the button and Ctrl+Enter |
+| `size`, `autosave: true \| ms`, `afterSubmit: "close" \| "reset" \| "keep"` | |
 
 `fields` is an object keyed by **typed path** (`"address.city"`). Each path appears once.
-Every dynamic property receives one argument: `{ values, ctx, props, edit }`, plus `row` and `index` in lists
+Every dynamic property receives one argument: `{ values, ctx, props, edit, value }` (`value`: the record the form was opened with), plus `row` and `index` in lists
 and `parent` in nested lists.
 
 ### Fields
@@ -138,15 +147,19 @@ f.text("Name")
   .readOnly(x?)                            // read view of the same kind
   .lockedOnEdit()                          // editable on create, read-only on edit (keys)
   .fixed(({ props }) => props.ownerId)     // caller fixes the value: set + read-only
-  .onChange((value, { set, args }) => set("currency", …))   // user changes only, may be async
+  .onChange((value, { set, rows, args }) => set("currency", …))   // user changes (and the engine's single-option pick), may be async
   .config(({ values, row, parent }) => ({ options: … }))    // config that depends on values (typed by the kind)
   .unique()                                // in a list: each value once; new rows get the next free one
+  .unique({ prefill: false })              // the same, new rows start empty (long lists)
+  .inherits(({ ctx }) => ctx.fromTemplate)  // empty = inherit: shows what applies, "override" / "use inherited"
+  .revealable("Cc", { at: "to" })          // collapsed while empty, a button next to the label of `to` (or in place); opening focuses it
 ```
 
 Engine builders:
 
 ```ts
 f.when("period", { day: f.date("Date"), range: f.date("From") })   // variant per value, none = hidden
+f.when(({ ctx, values }) => ctx.kinds[values.kind]?.mode, { relative: f.number("%"), absolute: f.money("Amount") })   // by a derived value
 f.display(({ values }) => total(values))                            // content at a path
 f.note("Shown on the receipt.")
 f.custom(MyComponent)                                               // escape hatch, see hooks
@@ -173,7 +186,10 @@ items: f.rows(
       toRow: (p) => ({ product_id: p.id, title: p.name, qty: 1 }),
       unique: "product_id",                      // picked items are disabled
       placement: "sidebar",                      // or "inline" (above the rows)
-      disabled: ({ values }) => !values.customer_id,
+      disabled: ({ values }) => !values.customer_id && "Choose a customer first",   // the whole picker; a string says why
+      empty: ({ values }) => …,                  // text when nothing matches; `placeholder` likewise
+      itemDisabled: (p) => (p.stock === 0 ? "Out of stock" : false),   // single items; a string says why
+      caption: (p) => p.variant,                 // second line per item
       custom: { label: "Custom line", row: () => ({ title: "" }) },
     }),
   },
@@ -184,12 +200,26 @@ Columns are keyed by path; content without a value (`display`, `note`) may use a
 an unknown key is a type error (typo).
 
 Options are the **second argument**, not a chain: `f.rows(...).as(...)` would lose the row type.
+Modifiers after a list (`.label()`, `.if()`, `.hint()`, `.revealable()`) need the path written first,
+`f.rows("items", (r) => …).label("Items")`: with a modifier the path's type cannot reach the columns
+(a TypeScript limit). The path must match the key; a mismatch throws.
+An empty list with `.revealable("Add gifts")` shows only that button until opened.
+Without `add`, a list shows the default add button only when it has no picker: the rows of a list with a
+picker come from the picker (a free row through `picker.custom`); an explicit `add` shows its button as usual.
 `add` and `picker` may also be functions of the list arguments (`({ props }) => …`; `false` / `undefined` = none);
 return a picker defined once, typed by its list: `const p = f.picker("items", { … })` inside the definition.
-A list with a sidebar picker opens as a wide dialog, like one with panels.
+A list with a sidebar picker opens as a wide dialog, like one with panels. While the list is hidden
+(`if` of its section), the picker stays in place, disabled: the dialog does not change size.
 
 Nested lists: `r.rows((s) => ({ … }))` inside a row; their functions get `parent` (the enclosing row),
 and `r.picker(...)` gives a nested list a picker.
+
+Columns shared by several forms: a function of the row factory, typed by `RowFactory<kinds, Row, Ctx?, Props?>`.
+
+```ts
+const parts = (r: RowFactory<typeof kinds, Part, { units: Unit[] }>) => ({ name: r.text("Name"), qty: r.number("Qty") });
+items: f.rows((r) => ({ ...parts(r), note: r.text("Note") }))     // or f.rows(parts)
+```
 
 ## 3. Call site
 
@@ -201,7 +231,7 @@ and `r.picker(...)` gives a nested list a picker.
 | `trigger` / `open` + `onOpenChange` / `inline` | presentation: chosen here, not in the spec |
 | `pending` | data still loading: placeholders, no submit |
 | `readOnly` | show the record only: every field read-only, no submit (switching it starts a fresh session) |
-| `title`, `description`, `submitLabel` | per call site |
+| `title`, `description`, `submitLabel`, `pendingLabel`, `doneLabel` | per call site (one form, several uses) |
 | your `.props<P>()` | passed alongside |
 
 ```tsx
@@ -210,6 +240,42 @@ rows.map((t) => <button onClick={() => edit.open(t)}>Edit</button>); {edit.eleme
 ```
 
 A context hook that returns `undefined` also means "loading". Inside the spec `ctx` is never `undefined`.
+The hook runs only while the form is open (always for `inline`): a dialog behind a trigger loads nothing until
+it opens. Its result is compared structurally, so a hook may build new objects on every call.
+
+```ts
+.context(({ props, select }) => {
+  const parties = useParties();
+  const market = select((v) => v.marketplace);         // re-runs the hook when it changes; undefined before opening
+  const aspects = useAspects(market);                  // data by the current values: return ctx without it meanwhile
+  if (parties.error) return loadFailed(parties.error, parties.refetch);   // the form shows the error, with a retry
+  return parties.data && { parties: parties.data, aspects: aspects.data ?? [] };
+})
+```
+
+`unavailable(<ConnectAccount />)` instead of a context shows that content instead of the fields (nothing to submit).
+
+A dialog that gets only an id loads its record with `.load`, like the context hook (while open, `loadFailed` /
+`unavailable` work there too):
+
+```ts
+form(orderSchema)
+  .value<{ id: string }>()                                    // what the call site passes: a table row
+  .load(({ value }) => {
+    const order = useOrder(value?.id);                        // hooks allowed
+    if (!value) return null;                                  // null: create
+    if (order.error) return loadFailed(order.error, order.refetch);
+    return order.data;                                        // undefined: loading; the record: edit
+  })
+  .context(({ value }) => …)                                  // sees the loaded record
+  .define((f) => ({ defaults: (order) => …, … }));
+// <OrderForm value={row} … /> · useFormDialog(OrderForm, …).open(row)
+```
+
+While data loads, a static title shows, and one that reads only `props`, `value` or `edit`.
+
+Options that come from hooks belong here too: load them in the context hook and pass them with
+`.config(({ ctx }) => ({ options: ctx.parties }))`, so "single option" and `.unique()` see them.
 
 ## 4. Custom code
 
@@ -220,8 +286,8 @@ const field = useField<number>();   // { value, set, blur, error, readOnly, id, 
 const product = useArgs(({ row, parent, ctx, props }) => …);   // arguments of this field; select to limit re-renders
 const total = useValues((v) => sum(v.items));
 const rows = useRows<Line>("items"); // { keys, rows, append, insert, remove, move }
-const api = useFormApi();            // { get, set, submit, isDirty, reset, busy }
-// api.reset(): back to the opened values · await api.busy(upload(file)): submit waits for it
+const api = useFormApi();            // { get, set, submit, isDirty, reset, resetField, busy }
+// api.reset(): back to the opened values · api.resetField("note"): only there · await api.busy(upload(file)): submit waits for it
 ```
 
 `set` counts as a user change: effects, validation timing and autosave apply.
@@ -234,6 +300,32 @@ const customerId = OrderForm.useValues((v) => v.customer_id);
 const product = OrderForm.useRowArgs("lines", ({ row, props }) => props.products.find((p) => p.id === row.product_id));
 const currency = OrderForm.useArgs(({ props }) => props.currency);
 ```
+
+## Bulk editing
+
+The same form edits several records at once:
+
+```tsx
+<SkuForm.Bulk
+  records={selected}                                   // records as `value` would get them; `.load` does not run
+  trigger={<Button>Edit {selected.length}</Button>}
+  action={({ records, changes, paths }) => patchSkus(records.map((s) => s.id), changes)}
+/>
+```
+
+- Every field at form level is compared across the records (`defaults` runs per record). A list counts as one value.
+  - **same**: all records hold the value shown.
+  - **mixed**: they differ; the input starts empty, `FieldProps.mixed` is set, `FieldFrame.bulk.values` lists the values with their counts
+    (`display`: the kind's read view).
+  - **set**: the user changed it (also by clearing, or through an `onChange` / effect); it goes to every record.
+- `FieldFrame` / `Rows` get `bulk: { total, state, values?, onReset?, onClear? }`: render "Mixed (3 values)", "Set for 12"
+  with a way back (`onReset`), and "Clear for all" (`onClear`).
+- Only set fields are validated: each record, with the set values applied, must pass the schema *there* (rules across fields
+  included); errors elsewhere do not block, those fields are not sent.
+- The action gets the records, `changes` (validated values at the set paths only) and `paths`. `toInput` does not run.
+- `args.bulk` holds the records, e.g. for the title: ``({ bulk }) => (bulk ? `${bulk.length} SKUs` : "SKU")``; `edit` is true.
+- A mixed choice is never filled with its only option; conditions see a mixed value as empty (set it first to reach fields behind it).
+- Hidden fields are not cleared on the records: only what the user set is sent.
 
 ## 5. Errors and schema
 
@@ -261,9 +353,9 @@ These hold for every form; the kit may change them once via `behavior`:
 
 | Rule | Default |
 |---|---|
-| `hidden` | `"empty-if-seen"`: a field shown and then hidden is emptied; a field never shown keeps its default. Panel switches do not hide. Alternatives: `"omit"`, `"keep"` |
+| `hidden` | `"empty-if-seen"`: a field shown and then hidden is emptied; a field never shown keeps its default. Panel switches do not hide. Nothing is written below an object that is `null`: switching an optional block off stays off. Alternatives: `"omit"`, `"keep"` |
 | `validation` | `"submit-then-blur"`: nothing before the first submit, then on blur; while typing errors only disappear. Autosave forms validate on change |
-| `collapseSingleOption` | a choice with exactly one option is selected and shown read-only |
+| `collapseSingleOption` | a choice with exactly one option is selected and shown read-only. The choice is a default, not an edit: its `onChange` and `effects` run (what follows is filled in), but neither makes the form dirty (no autosave, no "discard?") |
 | `focusFirstError` | after a failed submit: focus, scroll, switch panel |
 | `confirmDiscard` | closing a dirty dialog asks first; leaving the page with unsaved changes asks too (`beforeunload`) |
 | `autosaveDelay` | 800 ms; saves are latest-wins, flushed on page hide and unmount |
@@ -281,6 +373,8 @@ Also built in: Ctrl/Cmd+Enter submits, a fresh session on every open, and rows w
 | transform before submit | `toInput` |
 | per-form override flag after a server confirm | `confirm: { retry: (data) => ({ ...data, flag: true }) }` |
 | options computed in a render slot | `.config(({ values, row, parent }) => ({ options }))` |
+| a field whose empty value means "use the default from elsewhere" | `.inherits(({ ctx }) => ctx.templateValue)` |
+| extra fields behind a button (Cc, Bcc, a note) | `.revealable("Cc", { at: "to" })` |
 | render slots with form-library APIs | a kind, or `f.custom(...)` with `useField` / `useRows` |
 | `invalidates` / navigation props | inside `action` / `onSuccess(result)` |
 | `hidden: (v, ctx, edit) => …` | `.if(...)`, `.createOnly()`, `.editOnly()` |

@@ -1,5 +1,5 @@
-import type { Dyn, Hint } from "./args";
-import type { Path, PathValue } from "./path";
+import type { Content, Dyn, Hint } from "./args";
+import type { Element, Path, PathValue, RowsPath } from "./path";
 
 /**
  * Visibility condition, kept as data so the runtime can track dependencies.
@@ -13,9 +13,22 @@ export type Condition =
   | { readonly type: "test"; readonly test: (args: never) => boolean }
   | { readonly type: "edit"; readonly edit: boolean };
 
+/**
+ * List operations for effects; they keep row identity (errors, touched state move with the row).
+ * - Not a user change: no effects cascade.
+ */
+export interface RowTools<S> {
+  append<K extends RowsPath<S>>(path: K, row: Element<PathValue<S, K>>): void;
+  insert<K extends RowsPath<S>>(path: K, index: number, row: Element<PathValue<S, K>>): void;
+  remove<K extends RowsPath<S>>(path: K, index: number): void;
+  move<K extends RowsPath<S>>(path: K, from: number, to: number): void;
+}
+
 /** Effect tools handed to `onChange`. Paths are relative to the scope. */
 export interface ChangeTools<S, A> {
   readonly set: <K extends Path<S>>(path: K, value: PathValue<S, K>) => void;
+  /** Row operations: removing a row with `set` would hand its errors to the next one. */
+  readonly rows: RowTools<S>;
   readonly args: A;
 }
 
@@ -36,10 +49,18 @@ export interface FieldDef {
   readonly onChange?: (value: never, tools: never) => void | Promise<void>;
   /** Per-evaluation config, merged over `config` (dependent options). */
   readonly dynamicConfig?: (args: never) => object;
-  /** Each value at most once across the rows of its list. */
-  readonly unique?: boolean;
-  /** `when`: the variants keyed by the stringified value at `path`. */
-  readonly cases?: { readonly path: string; readonly fields: Readonly<Record<string, FieldDef>> };
+  /** Each value at most once across the rows of its list; `prefill: false` leaves new rows empty. */
+  readonly unique?: boolean | { readonly prefill: false };
+  /** `.inherits(fn)`: what an empty value inherits. */
+  readonly inherited?: (args: never) => unknown;
+  /** `.revealable(label)`: collapsed while empty, behind a button. */
+  readonly reveal?: { readonly label: string; readonly at?: string };
+  /** `when`: the variants keyed by the stringified value at `path`, or by what `select` returns. */
+  readonly cases?: {
+    readonly path?: string;
+    readonly select?: (args: never) => unknown;
+    readonly fields: Readonly<Record<string, FieldDef>>;
+  };
 }
 
 /**
@@ -90,7 +111,10 @@ export interface Field<V, A, S, Config = unknown> {
    * and shown read-only; `undefined` leaves the field editable.
    */
   fixed(fn: (args: A) => V | undefined): this;
-  /** React to user changes only; never runs on open or on programmatic sets. */
+  /**
+   * React to user changes; never runs on programmatic sets.
+   * - Also when the engine picks a choice's only option (a default): what follows is filled in, not dirty.
+   */
   onChange(effect: (value: V, tools: ChangeTools<S, A>) => void | Promise<void>): this;
   /**
    * Config that depends on values, context or the row (options of a choice).
@@ -101,9 +125,23 @@ export interface Field<V, A, S, Config = unknown> {
   /**
    * In a list: each value at most once across the rows.
    * - Options other rows use are left out (kinds with `options` and `withOptions`).
-   * - A new row gets the first free value; adding stops when none is left.
+   * - A new row gets the first free value (`prefill: false`: none, for long lists);
+   *   adding stops when none is left.
    */
-  unique(): this;
+  unique(options?: { readonly prefill?: boolean }): this;
+  /**
+   * An empty value means "inherit": `fn` names what applies instead (a value from a template, a parent).
+   * - Empty: the inherited value is shown with an "override" action; overriding shows the input,
+   *   "use inherited" empties the value again.
+   * - `fn` returning `undefined`: nothing to inherit, the field is plain.
+   */
+  inherits(fn: (args: A) => Content | undefined): this;
+  /**
+   * Collapsed while empty: a button with `label` shows the field (Cc, Bcc, a note).
+   * - `at`: put the button next to another field's label (e.g. Cc and Bcc at "to"); else in place.
+   * - A value keeps it open; it collapses again when the form reopens empty.
+   */
+  revealable(label: string, options?: { readonly at?: Path<S> }): this;
 }
 
 /** Runtime implementation shared by all kinds. Immutable: every call returns a copy. */
@@ -167,8 +205,16 @@ export class FieldBuilder {
     return this.with({ onChange });
   }
 
-  unique() {
-    return this.with({ unique: true });
+  inherits(inherited: (args: never) => unknown) {
+    return this.with({ inherited });
+  }
+
+  revealable(label: string, options: { at?: string } = {}) {
+    return this.with({ reveal: { label, ...(options.at !== undefined && { at: options.at }) } });
+  }
+
+  unique(options: { prefill?: boolean } = {}) {
+    return this.with({ unique: options.prefill === false ? { prefill: false } : true });
   }
 
   config(dynamicConfig: (args: never) => object) {

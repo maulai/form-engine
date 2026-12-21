@@ -9,7 +9,7 @@ import { layout } from "./html-kit";
 afterEach(cleanup);
 beforeEach(() => resetKindChecks());
 
-const base: FieldProps<string> = { id: "x", value: "", onChange: () => {}, onBlur: () => {}, readOnly: false, invalid: false, config: undefined };
+const base: FieldProps<string> = { id: "x", value: "", empty: "", onChange: () => {}, onBlur: () => {}, readOnly: false, invalid: false, config: undefined };
 
 describe("controlProps", () => {
   test("only what is set", () => {
