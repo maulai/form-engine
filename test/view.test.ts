@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
-import { evaluate, initialValues, type FieldView, type View } from "../src/core";
+import { evaluate, initialValues, listPanelIndex, type FieldView, type View } from "../src/core";
 import { form } from "./kit";
 
 const schema = z.object({
@@ -235,6 +235,45 @@ describe("panels", () => {
     expect(view.panels[1]).toMatchObject({ name: "Company", status: "incomplete", active: true });
     const gone = evaluate({ spec, values: values({ kind: "person" }), activePanel: 1 });
     expect(gone.activePanel).toBe(0);
+  });
+});
+
+describe("list panels", () => {
+  const { spec } = form(schema, (f) => ({
+    panels: [
+      { name: "General", sections: [{ fields: { name: f.text("Name") } }] },
+      {
+        list: f.rows("addresses", (r) => ({ street: r.text("Street"), state: r.text("State").if("country", "DE") }), { sortable: true }),
+        name: ({ row, index }) => row.street || `Address ${index + 1}`,
+      },
+    ],
+  }));
+  const two = values({ addresses: [{ street: "Main", country: "DE", state: "BY" }, { street: "", country: "AT", state: "" }] });
+
+  test("a panel per row, its fields row-relative; inactive rows still have slots", () => {
+    const view = evaluate({ spec, values: two, activePanel: listPanelIndex(1, 1) });
+    expect(view.panels.map((p) => [p.name, p.active, p.list?.index])).toEqual([
+      ["General", false, undefined],
+      ["Main", false, 0],
+      ["Address 2", true, 1],
+    ]);
+    expect(keys(view)).toEqual(["street"]);
+    expect(fields(view)[0]?.path).toBe("addresses.1.street");
+    expect(view.slots.map((s) => [s.path, s.visible, s.panel])).toEqual([
+      ["name", true, 0],
+      ["addresses.0.street", true, listPanelIndex(1, 0)],
+      ["addresses.0.state", true, listPanelIndex(1, 0)],
+      ["addresses.1.street", true, listPanelIndex(1, 1)],
+      ["addresses.1.state", false, listPanelIndex(1, 1)],
+    ]);
+    expect(view.lists?.map((l) => [l.path, l.count, l.base])).toEqual([["addresses", 2, listPanelIndex(1, 0)]]);
+  });
+
+  test("a list without rows has no panel, but its add entry; a gone row falls back", () => {
+    const view = evaluate({ spec, values: values(), activePanel: listPanelIndex(1, 3) });
+    expect(view.panels.map((p) => p.name)).toEqual(["General"]);
+    expect(view.activePanel).toBe(0);
+    expect(view.lists?.[0]?.count).toBe(0);
   });
 });
 

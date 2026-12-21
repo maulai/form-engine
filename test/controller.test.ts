@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
-import { createController, type ErrorAdapter, type FieldView, type View } from "../src/core";
+import { createController, listPanelIndex, type ErrorAdapter, type FieldView, type View } from "../src/core";
 import { form, kinds } from "./kit";
 
 const schema = z.object({
@@ -199,6 +199,22 @@ describe("panels", () => {
       { name: "B", sections: [{ fields: { name: f.text("Name") } }] },
     ],
   }));
+
+  test("an error in a row of a list panel opens that row's panel", async () => {
+    const listed = form(schema, (f) => ({
+      panels: [
+        { name: "A", sections: [{ fields: { email: f.text("E-mail") } }] },
+        { list: f.rows("items", (r) => ({ title: r.text("Title") })), name: ({ index }) => `Item ${index + 1}` },
+      ],
+    }));
+    const c = createController({ definition: listed, kinds, action: vi.fn() });
+    c.open({ value: { ...blank, email: "a@b.de", name: "Ada" } });
+    c.rows.append("items", { title: "ok", qty: 1, total: 1 });
+    c.rows.append("items", { title: "", qty: 1, total: 1 });
+    await c.submit();
+    expect(c.getState().activePanel).toBe(listPanelIndex(1, 1));
+    expect([...c.getState().errorPanels]).toEqual([listPanelIndex(1, 1)]);
+  });
 
   test("a failed submit opens the panel of the first error and marks it", async () => {
     const c = createController({ definition: paneled, kinds, action: vi.fn() });
